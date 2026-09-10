@@ -111,6 +111,13 @@ class TWCSlave:
         logger.error("No vehicle module enabled")
         return None
 
+    def _vehicle_present_for_api_control(self):
+        """Return whether the heartbeat proves a vehicle is connected."""
+        return (
+            self.reportedAmpsActual >= 1.0
+            or self.reportedState not in (0x00, 0x02)
+        )
+
     def _apply_vehicle_rate_control(self, desiredAmpsOffered, chargeRateControl):
         if getattr(self.master, "isShuttingDown", lambda: False)() is True:
             self.APIcontrol = False
@@ -120,6 +127,10 @@ class TWCSlave:
         )
         if not useVehicleControl:
             return None
+        if not self._vehicle_present_for_api_control():
+            self.APIcontrol = False
+            return None
+
 
         self.APIcontrol = True
         self.vehicleRateRaised = False
@@ -626,9 +637,8 @@ class TWCSlave:
             elif (
                 self.lastAmpsOffered >= self.config["config"]["minAmpsPerTWC"]
                 and self.reportedAmpsActual < 1.0
-                and self.reportedState != 0x02
+                and self._vehicle_present_for_api_control()
             ):
-                # Car is not charging and is not reporting an error state, so
                 # try starting charge via car api.
                 self.master.startCarsCharging(self.currentVIN)
             elif self.reportedAmpsActual >= 1.0:

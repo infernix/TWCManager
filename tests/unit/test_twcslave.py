@@ -462,6 +462,7 @@ class TestTWCSlaveVehicleRateControl:
         }
         slave = TWCSlave(bytearray(b"AB"), 32, config, master)
         slave.currentVIN = "TESTVIN"
+        slave.reportedState = 3
         return slave
 
     @pytest.mark.parametrize("charge_rate_control", [2, 3])
@@ -527,6 +528,18 @@ class TestTWCSlaveVehicleRateControl:
         assert result is None
         slave.master.stopCarsCharging.assert_not_called()
         slave.vehicleModule.setChargeRate.assert_not_called()
+
+    def test_ready_state_without_current_does_not_target_historical_vehicle(
+        self, slave
+    ):
+        slave.reportedState = 0
+        slave.reportedAmpsActual = 0
+        slave.getLastVehicle = Mock(return_value=Mock(VIN="UNPLUGGED"))
+
+        result = slave._apply_vehicle_rate_control(4, 3)
+
+        assert result is None
+        slave.master.queue_background_task.assert_not_called()
 
     def test_positive_vehicle_rate_control_is_queued_off_heartbeat(self, slave):
         vehicle = Mock(VIN="TESTVIN")
