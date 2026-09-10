@@ -135,6 +135,21 @@ class TWCSlave:
         self.vinQueryAttempt = 1
         return True
 
+    def _clear_current_vehicle_identity(self):
+        if self.currentVIN:
+            self.lastVIN = self.currentVIN
+        self.VINData = ["", "", ""]
+        self.currentVIN = ""
+        self.lastVINQuery = 0
+        self.vinQueryAttempt = 0
+        self.master.updateVINStatus()
+
+    def _handle_vehicle_presence_transition(self, vehicle_was_present):
+        vehicle_is_present = self._vehicle_present_for_api_control()
+        if vehicle_was_present and not vehicle_is_present:
+            self._clear_current_vehicle_identity()
+        elif not vehicle_was_present and vehicle_is_present and not self.currentVIN:
+            self._queue_current_vehicle_vin_query()
 
     def _apply_vehicle_rate_control(self, desiredAmpsOffered, chargeRateControl):
         if getattr(self.master, "isShuttingDown", lambda: False)() is True:
@@ -696,12 +711,7 @@ class TWCSlave:
         self.reportedAmpsMax = ((heartbeatData[1] << 8) + heartbeatData[2]) / 100
         self.reportedAmpsActual = ((heartbeatData[3] << 8) + heartbeatData[4]) / 100
         self.reportedState = heartbeatData[0]
-        if (
-            not vehicle_was_present
-            and self._vehicle_present_for_api_control()
-            and not self.currentVIN
-        ):
-            self._queue_current_vehicle_vin_query()
+        self._handle_vehicle_presence_transition(vehicle_was_present)
         self.refreshingChargerLoadStatus()
 
         if self.reportedState == 0x02:

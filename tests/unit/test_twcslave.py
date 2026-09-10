@@ -592,3 +592,39 @@ class TestTWCSlaveVehicleRateControl:
 
         assert result is None
         slave.master.queue_background_task.assert_not_called()
+
+
+    def test_presence_transition_queries_vin_for_connected_idle_vehicle(self, slave):
+        slave.currentVIN = ""
+        slave.lastVINQuery = 0
+        slave.reportedState = 3
+        slave.reportedAmpsActual = 0
+
+        slave._handle_vehicle_presence_transition(vehicle_was_present=False)
+
+        slave.master.queue_background_task.assert_called_once_with(
+            {
+                "cmd": "getVehicleVIN",
+                "slaveTWC": slave.TWCID,
+                "vinPart": 0,
+            }
+        )
+
+    def test_departure_moves_current_vin_to_history_and_clears_query(self, slave):
+        slave.currentVIN = "TESTVIN"
+
+        slave.lastVIN = "OLDVIN"
+        slave.VINData = ["TESTVIN", "", ""]
+        slave.lastVINQuery = 42
+        slave.vinQueryAttempt = 3
+        slave.reportedState = 0
+        slave.reportedAmpsActual = 0
+
+        slave._handle_vehicle_presence_transition(vehicle_was_present=True)
+
+        assert slave.currentVIN == ""
+        assert slave.lastVIN == "TESTVIN"
+        assert slave.VINData == ["", "", ""]
+        assert slave.lastVINQuery == 0
+        assert slave.vinQueryAttempt == 0
+        slave.master.updateVINStatus.assert_called_once_with()

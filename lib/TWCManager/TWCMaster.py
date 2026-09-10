@@ -1353,17 +1353,13 @@ class TWCMaster:
                         # Amps have been below threshold for 5+ seconds — confirmed stop
                         slaveTWC.chargingDroppedBelowThresholdTime = 0
 
-                        # Clear the VIN details for this slave and move the last
-                        # vehicle's VIN to lastVIN
-                        slaveTWC.VINData = ["", "", ""]
+                        # A charge session can end while the vehicle remains
+                        # connected. Preserve its current identity so a later
+                        # charge request can safely target the same VIN. The
+                        # heartbeat presence transition clears it on departure.
                         if slaveTWC.currentVIN:
                             slaveTWC.lastVIN = slaveTWC.currentVIN
-                        slaveTWC.currentVIN = ""
-                        self.updateVINStatus()
-
-                        # Stop querying for Vehicle VIN
-                        slaveTWC.lastVINQuery = 0
-                        slaveTWC.vinQueryAttempt = 0
+                            self.updateVINStatus()
 
                         # Close off the current charging session
                         self.recordVehicleSessionEnd(slaveTWC)
@@ -1594,9 +1590,10 @@ class TWCMaster:
 
     def retryVINQuery(self):
         # For each Slave TWC, check if it's been more than 60 seconds since the last
-        # VIN query without a VIN. If so, query again.
+        # VIN query without a VIN. Connected idle vehicles still need retries because
+        # an exact VIN is required before vehicle-side charging can start.
         for slaveTWC in self.getSlaveTWCs():
-            if slaveTWC.isCharging == 1:
+            if slaveTWC._vehicle_present_for_api_control():
                 if (
                     slaveTWC.lastVINQuery > 0
                     and slaveTWC.vinQueryAttempt < 6
@@ -1614,6 +1611,7 @@ class TWCMaster:
                         slaveTWC.lastVINQuery = time.time()
             else:
                 slaveTWC.lastVINQuery = 0
+                slaveTWC.vinQueryAttempt = 0
 
     def saveNormalChargeLimit(self, ID, outsideLimit, lastApplied):
         if not "chargeLimits" in self.settings:

@@ -919,3 +919,80 @@ class TestGracefulShutdown:
 
         assert master.gracefulShutdownComplete(now=144) is False
         assert master.gracefulShutdownComplete(now=145) is True
+
+
+class TestTWCMasterVehicleIdentityLifecycle:
+    def test_charge_session_end_retains_connected_vehicle_identity(self):
+        from TWCManager.TWCMaster import TWCMaster
+
+        slave = Mock(
+            TWCID=bytearray(b"AB"),
+            reportedAmpsActual=0,
+            reportedState=3,
+            isCharging=1,
+            chargingDroppedBelowThresholdTime=90,
+            currentVIN="TESTVIN",
+            lastVIN="OLDVIN",
+            VINData=["TESTVIN", "", ""],
+            lastVINQuery=42,
+            vinQueryAttempt=3,
+            lastChargingStart=80,
+        )
+        master = Mock(stopTimeout=datetime.max)
+        master.getSlaveTWCs.return_value = [slave]
+        master.getModulesByType.return_value = []
+
+        with patch("TWCManager.TWCMaster.time.time", return_value=100):
+            result = TWCMaster.num_cars_charging_now(master)
+
+        assert result == 0
+        assert slave.isCharging == 0
+        assert slave.currentVIN == "TESTVIN"
+
+        assert slave.lastVIN == "TESTVIN"
+        assert slave.VINData == ["TESTVIN", "", ""]
+        assert slave.lastVINQuery == 42
+        assert slave.vinQueryAttempt == 3
+        master.recordVehicleSessionEnd.assert_called_once_with(slave)
+        master.updateVINStatus.assert_called_once_with()
+
+    def test_vin_query_retries_while_connected_but_not_charging(self):
+        from TWCManager.TWCMaster import TWCMaster
+
+        slave = Mock(
+            TWCID=bytearray(b"AB"),
+            isCharging=0,
+            lastVINQuery=39,
+            vinQueryAttempt=1,
+            currentVIN="",
+        )
+        slave._vehicle_present_for_api_control.return_value = True
+        master = Mock()
+        master.getSlaveTWCs.return_value = [slave]
+
+        with patch("TWCManager.TWCMaster.time.time", return_value=100):
+            TWCMaster.retryVINQuery(master)
+
+        master.queue_background_task.assert_called_once_with(
+            {
+                "cmd": "getVehicleVIN",
+                "slaveTWC": slave.TWCID,
+                "vinPart": 0,
+            }
+        )
+        assert slave.vinQueryAttempt == 2
+        assert slave.lastVINQuery == 100
+
+    def test_vin_query_state_resets_when_charger_is_empty(self):
+        from TWCManager.TWCMaster import TWCMaster
+
+        slave = Mock(lastVINQuery=39, vinQueryAttempt=3, currentVIN="")
+        slave._vehicle_present_for_api_control.return_value = False
+        master = Mock()
+        master.getSlaveTWCs.return_value = [slave]
+
+        TWCMaster.retryVINQuery(master)
+
+        master.queue_background_task.assert_not_called()
+        assert slave.lastVINQuery == 0
+        assert slave.vinQueryAttempt == 0
