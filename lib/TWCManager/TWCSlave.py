@@ -160,13 +160,15 @@ class TWCSlave:
             self.__lastAPIAmpsRepeat = 0
             self.__lastAPIAmpsValue = int(desiredAmpsOffered)
             if not self._queue_vehicle_rate(int(desiredAmpsOffered)):
-                return 0
+                # Until the current VIN is known, let the Wall Connector offer
+                # power directly. A historical VIN may belong to another car.
+                return None
 
         # The vehicle now enforces the limit, so the TWC must not constrain it.
         return self.wiringMaxAmps
 
     def _queue_vehicle_rate(self, chargeRate):
-        vehicle = self.getLastVehicle()
+        vehicle = self.getCurrentVehicle()
         vin = getattr(vehicle, "VIN", None)
         if not vin:
             return False
@@ -1272,15 +1274,21 @@ class TWCSlave:
             self.reportedAmpsActual
         ) * self.master.getRealPowerFactor(self.reportedAmpsActual)
 
-    def getLastVehicle(self):
-        currentVehicle = None
-        lastVehicle = None
+    def getCurrentVehicle(self):
+        if not self.currentVIN:
+            return None
         for vehicle in self.master.getModuleByName("TeslaAPI").getCarApiVehicles():
             if self.currentVIN == vehicle.VIN:
-                currentVehicle = vehicle
+                return vehicle
+        return None
+
+    def getLastVehicle(self):
+        currentVehicle = self.getCurrentVehicle()
+        lastVehicle = None
+        for vehicle in self.master.getModuleByName("TeslaAPI").getCarApiVehicles():
             if self.lastVIN == vehicle.VIN:
                 lastVehicle = vehicle
-        if currentVehicle != None:
+        if currentVehicle is not None:
             return currentVehicle
         if lastVehicle != None:
             return lastVehicle

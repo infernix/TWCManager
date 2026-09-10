@@ -500,7 +500,7 @@ class TestTWCSlaveVehicleRateControl:
     def test_vehicle_rate_is_queued_for_known_vin(self, slave):
         vehicle = Mock()
         vehicle.VIN = "TESTVIN"
-        slave.getLastVehicle = Mock(return_value=vehicle)
+        slave.getCurrentVehicle = Mock(return_value=vehicle)
 
         result = slave._queue_vehicle_rate(16)
 
@@ -515,7 +515,7 @@ class TestTWCSlaveVehicleRateControl:
         )
 
     def test_vehicle_rate_waits_for_known_vin(self, slave):
-        slave.getLastVehicle = Mock(return_value=None)
+        slave.getCurrentVehicle = Mock(return_value=None)
 
         result = slave._queue_vehicle_rate(16)
 
@@ -534,16 +534,17 @@ class TestTWCSlaveVehicleRateControl:
     ):
         slave.reportedState = 0
         slave.reportedAmpsActual = 0
-        slave.getLastVehicle = Mock(return_value=Mock(VIN="UNPLUGGED"))
+        slave.getCurrentVehicle = Mock(return_value=Mock(VIN="UNPLUGGED"))
 
         result = slave._apply_vehicle_rate_control(4, 3)
 
         assert result is None
         slave.master.queue_background_task.assert_not_called()
+        slave.getCurrentVehicle.assert_not_called()
 
     def test_positive_vehicle_rate_control_is_queued_off_heartbeat(self, slave):
         vehicle = Mock(VIN="TESTVIN")
-        slave.getLastVehicle = Mock(return_value=vehicle)
+        slave.getCurrentVehicle = Mock(return_value=vehicle)
         slave._TWCSlave__lastAPIAmpsRequest = 0
 
         result = slave._apply_vehicle_rate_control(4, 3)
@@ -559,11 +560,15 @@ class TestTWCSlaveVehicleRateControl:
         )
         slave.vehicleModule.setChargeRate.assert_not_called()
 
-    def test_positive_vehicle_rate_control_stays_zero_until_vin_known(self, slave):
-        slave.getLastVehicle = Mock(return_value=None)
+    def test_positive_vehicle_rate_control_uses_twc_until_current_vin_known(
+        self, slave
+    ):
+        slave.currentVIN = ""
+        slave.lastVIN = "UNPLUGGED"
+        slave.getCurrentVehicle = Mock(return_value=None)
         slave._TWCSlave__lastAPIAmpsRequest = 0
 
         result = slave._apply_vehicle_rate_control(4, 3)
 
-        assert result == 0
+        assert result is None
         slave.master.queue_background_task.assert_not_called()
