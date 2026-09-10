@@ -117,6 +117,24 @@ class TWCSlave:
             self.reportedAmpsActual >= 1.0
             or self.reportedState not in (0x00, 0x02)
         )
+    def _queue_current_vehicle_vin_query(self):
+        if (
+            self.currentVIN
+            or self.lastVINQuery > 0
+            or not self._vehicle_present_for_api_control()
+        ):
+            return False
+        self.master.queue_background_task(
+            {
+                "cmd": "getVehicleVIN",
+                "slaveTWC": self.TWCID,
+                "vinPart": 0,
+            }
+        )
+        self.lastVINQuery = time.time()
+        self.vinQueryAttempt = 1
+        return True
+
 
     def _apply_vehicle_rate_control(self, desiredAmpsOffered, chargeRateControl):
         if getattr(self.master, "isShuttingDown", lambda: False)() is True:
@@ -640,6 +658,7 @@ class TWCSlave:
                 self.lastAmpsOffered >= self.config["config"]["minAmpsPerTWC"]
                 and self.reportedAmpsActual < 1.0
                 and self._vehicle_present_for_api_control()
+                and bool(self.currentVIN)
             ):
                 # try starting charge via car api.
                 self.master.startCarsCharging(self.currentVIN)
@@ -672,10 +691,17 @@ class TWCSlave:
 
         now = time.time()
         self.timeLastRx = now
+        vehicle_was_present = self._vehicle_present_for_api_control()
 
         self.reportedAmpsMax = ((heartbeatData[1] << 8) + heartbeatData[2]) / 100
         self.reportedAmpsActual = ((heartbeatData[3] << 8) + heartbeatData[4]) / 100
         self.reportedState = heartbeatData[0]
+        if (
+            not vehicle_was_present
+            and self._vehicle_present_for_api_control()
+            and not self.currentVIN
+        ):
+            self._queue_current_vehicle_vin_query()
         self.refreshingChargerLoadStatus()
 
         if self.reportedState == 0x02:

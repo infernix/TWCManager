@@ -542,6 +542,26 @@ class TestTWCSlaveVehicleRateControl:
         slave.master.queue_background_task.assert_not_called()
         slave.getCurrentVehicle.assert_not_called()
 
+    def test_connected_state_queries_vin_before_vehicle_control(self, slave):
+        slave.currentVIN = ""
+        slave.lastVIN = "UNPLUGGED"
+        slave.reportedState = 3
+        slave.reportedAmpsActual = 0
+        slave.lastVINQuery = 0
+
+        result = slave._queue_current_vehicle_vin_query()
+
+        assert result is True
+        slave.master.queue_background_task.assert_called_once_with(
+            {
+                "cmd": "getVehicleVIN",
+                "slaveTWC": slave.TWCID,
+                "vinPart": 0,
+            }
+        )
+        assert slave.lastVINQuery > 0
+        assert slave.vinQueryAttempt == 1
+
     def test_positive_vehicle_rate_control_is_queued_off_heartbeat(self, slave):
         vehicle = Mock(VIN="TESTVIN")
         slave.getCurrentVehicle = Mock(return_value=vehicle)
