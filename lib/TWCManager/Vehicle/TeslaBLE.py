@@ -263,6 +263,7 @@ class TeslaBLE:
                 success_count = 0
                 attempted_count = 0
                 skipped_count = 0
+                deferred_vehicles = []
                 total_vehicles = len(self.master.settings["Vehicles"])
 
                 for vehicle in self.master.settings["Vehicles"].keys():
@@ -275,10 +276,7 @@ class TeslaBLE:
                             continue
                         if charge:
                             if self._stopAskingToStartCharging.get(vehicle):
-                                logger.debug(
-                                    "BLE: not re-requesting charge start for %s: already in desired state"
-                                    % vehicle
-                                )
+                                deferred_vehicles.append(vehicle)
                                 skipped_count += 1
                                 continue
                             if self._scheduleBlocksStart(vehicle):
@@ -306,6 +304,30 @@ class TeslaBLE:
                             f"BLE command exception for vehicle {vehicle}: {e}"
                         )
                         continue
+                # With no VIN from the TWC, a previous successful start can leave
+                # the actually plugged-in vehicle deferred indefinitely. Retry
+                # deferred vehicles only when every fresh candidate failed.
+                if charge and success_count == 0:
+                    for vehicle in deferred_vehicles:
+                        self._stopAskingToStartCharging.pop(vehicle, None)
+                        skipped_count -= 1
+                        attempted_count += 1
+                        try:
+                            vehicle_success = self.startCharging(vehicle)
+                        except Exception as e:
+                            logger.error(
+                                f"BLE command exception for deferred vehicle {vehicle}: {e}"
+                            )
+                            continue
+                        if vehicle_success:
+                            success_count += 1
+                            logger.debug(
+                                f"BLE command successful for deferred vehicle {vehicle}"
+                            )
+                            break
+                        logger.warning(
+                            f"BLE command failed for deferred vehicle {vehicle}"
+                        )
 
                 # A start can be considered handled when any eligible vehicle
                 # succeeds. An untargeted stop must succeed for every attempted
@@ -331,30 +353,29 @@ class TeslaBLE:
             logger.error(f"BLE car_api_charge failed with exception: {e}")
             return False
 
-    def _is_already_satisfied(self, output):
-        """Return True if output indicates the car is already in the desired charge state."""
+    def _is_already_satisfied(self, output, include_disconnected=True):
+        """Return whether output says the requested state is already satisfied."""
         if not output:
             return False
         if isinstance(output, bytes):
             output = output.decode("utf-8", errors="ignore")
+        reasons = [
+            "complete",
+            "is_charging",
+            "charging",
+            "requested",
+            "already_set",
+        ]
+        if include_disconnected:
+            reasons.append("disconnected")
         output_lower = output.lower()
         return any(
             ("car could not execute command: " + reason) in output_lower
-            for reason in (
-                "complete",
-                "is_charging",
-                "charging",
-                "requested",
-                "disconnected",
-                "already_set",
-            )
+            for reason in reasons
         )
 
-    def parseCommandOutput(self, output):
-        """
-        Enhanced command output parsing with detailed error categorization.
-        Returns True for success, False for failure.
-        """
+    def parseCommandOutput(self, output, include_disconnected=True):
+        """Return whether command output reports success or a satisfied state."""
         if not output:
             logger.debug("BLE command returned empty output")
             return False
@@ -380,7 +401,9 @@ class TeslaBLE:
                 logger.debug(f"BLE command success: {indicator}")
                 return True
 
-        if self._is_already_satisfied(output):
+        if self._is_already_satisfied(
+            output, include_disconnected=include_disconnected
+        ):
             logger.debug("BLE command success: already in desired state")
             return True
 
@@ -834,12 +857,14 @@ class TeslaBLE:
                 logger.error(f"Failed to send charging-start command to {vin}")
                 return False
 
-            success = self.parseCommandOutput(ret)
+            success = self.parseCommandOutput(ret, include_disconnected=False)
 
-            # If the car reported it is already in the desired state, record
-            # that so car_api_charge won't re-send the command next cycle
-            # (mirrors TeslaAPI's stopAskingToStartCharging logic).
-            if success and self._is_already_satisfied(ret):
+            # If the car reported it is already charging, record that so
+            # car_api_charge won't re-send the command next cycle. A disconnected
+            # vehicle cannot satisfy a start request.
+            if success and self._is_already_satisfied(
+                ret, include_disconnected=False
+            ):
                 self._stopAskingToStartCharging[vin] = True
                 logger.info(
                     "BLE: %s already in desired charge state; will not re-request" % vin

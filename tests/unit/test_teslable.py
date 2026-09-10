@@ -1,6 +1,6 @@
 """Regression tests for Tesla BLE command result handling."""
 
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from TWCManager.Vehicle.TeslaBLE import TeslaBLE
 
@@ -85,3 +85,36 @@ def test_untargeted_stop_fails_when_any_vehicle_stop_fails():
 
     assert result is False
     assert ble.stopCharging.call_count == 2
+
+
+def test_disconnected_vehicle_does_not_satisfy_start_request():
+    ble = TeslaBLE.__new__(TeslaBLE)
+    ble._stopAskingToStartCharging = {}
+    ble._isVehicleStopPending = Mock(return_value=False)
+    ble.wakeVehicle = Mock(return_value=True)
+    ble.sendCommand = Mock(
+        return_value="car could not execute command: disconnected"
+    )
+
+    result = ble.startCharging("UNPLUGGED")
+
+    assert result is False
+    assert "UNPLUGGED" not in ble._stopAskingToStartCharging
+
+
+def test_untargeted_start_retries_deferred_vehicle_after_fresh_candidate_fails():
+    ble = TeslaBLE.__new__(TeslaBLE)
+    ble.master = Mock()
+    ble.master.settings = {"Vehicles": {"UNPLUGGED": {}, "PLUGGED": {}}}
+    ble.master.config = {"config": {"respectVehicleSchedule": False}}
+    ble._stopAskingToStartCharging = {"PLUGGED": True}
+    ble.startCharging = Mock(side_effect=[False, True])
+
+    result = ble.car_api_charge({"charge": True})
+
+    assert result is True
+    assert ble.startCharging.call_args_list == [
+        call("UNPLUGGED"),
+        call("PLUGGED"),
+    ]
+    assert "PLUGGED" not in ble._stopAskingToStartCharging
