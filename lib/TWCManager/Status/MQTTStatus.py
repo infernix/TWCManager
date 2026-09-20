@@ -322,7 +322,12 @@ class MQTTStatus:
         # when we last sent a message. If it was less than msgRatePerTopic
         # seconds ago, we dampen it.
         now = time.time()
-        if self.__msgRatePerTopic and topic in self.__msgRate:
+        # VIN transitions drive plug-in automation; never drop them as telemetry.
+        if (
+            key_camelcase != "currentVehicleVIN"
+            and self.__msgRatePerTopic
+            and topic in self.__msgRate
+        ):
             if (now - self.__msgRate[topic]) < self.__msgRatePerTopic:
                 return True
 

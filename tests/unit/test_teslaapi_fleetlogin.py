@@ -9,9 +9,12 @@ Two variants are auto-selected by whether a client secret is configured:
 """
 
 from urllib.parse import urlsplit, parse_qs
+import time
+
+import jwt
 
 import pytest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 PKCE_TOKEN_URL = "https://auth.tesla.com/oauth2/v3/token"
 CONF_TOKEN_URL = "https://fleet-auth.prd.vn.cloud.tesla.com/oauth2/v3/token"
@@ -152,3 +155,158 @@ class TestTokenExchange:
         pasted = f"{REDIRECT}?code=pasted-code&state={state}"
         assert pkce_api.saveApiToken(pasted) == "success"
         assert parse_qs(requests_mock.last_request.text)["code"] == ["pasted-code"]
+
+
+def owner_token(**claims):
+    return jwt.encode(
+        {
+            "aud": ["https://owner-api.teslamotors.com"],
+            "ou_code": "EU",
+            "exp": int(time.time()) + 7200,
+            **claims,
+        },
+        key="",
+        algorithm="none",
+    )
+
+
+def test_owner_audience_takes_precedence_over_region():
+    api = new_api(teslaApiClientID="")
+    api.setCarApiBearerToken(owner_token())
+    assert api.getCarApiBaseURL() == "https://owner-api.teslamotors.com/api/1/vehicles"
+    api.setCarApiBearerToken(
+        jwt.encode(
+            {
+                "aud": ["https://fleet-api.prd.eu.vn.cloud.tesla.com"],
+                "ou_code": "EU",
+            },
+            key="",
+            algorithm="none",
+        )
+    )
+    assert (
+        api.getCarApiBaseURL()
+        == "https://fleet-api.prd.eu.vn.cloud.tesla.com/api/1/vehicles"
+    )
+
+
+def test_owner_refresh_needs_no_fleet_registration_and_persists_tokens(requests_mock):
+    api = new_api(teslaApiClientID="")
+    api.setCarApiBearerToken(owner_token(exp=int(time.time()) - 1))
+    api.carApiRefreshToken = "test-refresh-old"
+    replacement = owner_token()
+    requests_mock.post(
+        PKCE_TOKEN_URL,
+        json={
+            "access_token": replacement,
+            "refresh_token": "test-refresh-new",
+            "expires_in": 7200,
+        },
+    )
+    assert api.apiRefresh() is True
+    assert requests_mock.last_request.json()["client_id"] == "ownerapi"
+    assert "client_secret" not in requests_mock.last_request.json()
+    assert api.getCarApiBearerToken() == replacement
+    assert api.getCarApiRefreshToken() == "test-refresh-new"
+    assert api.getCarApiBaseURL() == "https://owner-api.teslamotors.com/api/1/vehicles"
+    api.master.queue_background_task.assert_called_with({"cmd": "saveSettings"})
+
+
+def test_owner_refresh_can_recover_missing_access_token(requests_mock):
+    api = new_api(teslaApiClientID="")
+    requests_mock.post(
+        PKCE_TOKEN_URL,
+        json={
+            "access_token": owner_token(),
+            "refresh_token": "test-refresh-new",
+            "expires_in": 7200,
+        },
+    )
+    assert api.setCarApiRefreshToken("test-refresh-old") is True
+    assert requests_mock.last_request.json()["client_id"] == "ownerapi"
+    assert api.getCarApiBaseURL() == "https://owner-api.teslamotors.com/api/1/vehicles"
+
+
+@pytest.mark.parametrize(
+    "configuration,endpoint",
+    [
+        ({}, PKCE_TOKEN_URL),
+        ({"teslaApiClientSecret": "test-client-secret"}, CONF_TOKEN_URL),
+    ],
+)
+def test_explicit_fleet_refresh_keeps_configured_client(
+    configuration, endpoint, requests_mock
+):
+    api = new_api(**configuration)
+    token = jwt.encode({"ou_code": "EU"}, key="", algorithm="none")
+    api.setCarApiBearerToken(token)
+    api.carApiRefreshToken = "test-fleet-refresh"
+    requests_mock.post(
+        endpoint,
+        json={
+            "access_token": token,
+            "refresh_token": "test-fleet-refresh-new",
+            "expires_in": 7200,
+        },
+    )
+    assert api.apiRefresh() is True
+    assert requests_mock.last_request.json()["client_id"] == "my-client-id"
+    assert (
+        api.getCarApiBaseURL()
+        == "https://fleet-api.prd.eu.vn.cloud.tesla.com/api/1/vehicles"
+    )
+
+
+def test_owner_token_never_uses_non_owner_proxy(requests_mock):
+    api = new_api(teslaApiClientID="", teslaProxy="https://fleet-proxy.example")
+    api.setCarApiBearerToken(owner_token())
+    assert api.car_api_available() is False
+    assert requests_mock.called is False
+
+
+def test_failed_refresh_clears_rejected_credentials_without_logging_them(
+    requests_mock, caplog
+):
+    api = new_api(teslaApiClientID="")
+    token = owner_token()
+    api.setCarApiBearerToken(token)
+    api.carApiRefreshToken = "test-refresh-rejected"
+    requests_mock.post(PKCE_TOKEN_URL, status_code=401, text="test-refresh-rejected")
+    assert api.apiRefresh() is False
+    assert api.getCarApiBearerToken() == ""
+    assert api.getCarApiRefreshToken() == ""
+    assert token not in caplog.text
+    assert "test-refresh-rejected" not in caplog.text
+
+
+def test_vehicle_read_retries_expired_owner_token_with_refreshed_credentials(
+    requests_mock,
+):
+    api = new_api(teslaApiClientID="")
+    api.setCarApiBearerToken(owner_token())
+    api.carApiRefreshToken = "test-refresh-old"
+    replacement = owner_token(sub="renewed")
+    requests_mock.post(
+        PKCE_TOKEN_URL,
+        json={
+            "access_token": replacement,
+            "refresh_token": "test-refresh-new",
+            "expires_in": 7200,
+        },
+    )
+    url = api.getCarApiBaseURL() + "/10"
+    requests_mock.get(
+        url,
+        [
+            {"status_code": 401, "text": "expired"},
+            {"json": {"response": {"state": "online"}}},
+        ],
+    )
+    with patch("TWCManager.Vehicle.TeslaAPI.Thread"):
+        api.addVehicle({"vin": "VIN_A", "id": 10})
+    result, response = api.getCarApiVehicles()[0].get_car_api(url, checkReady=False)
+    assert result is True
+    assert response["state"] == "online"
+    assert (
+        requests_mock.last_request.headers["Authorization"] == "Bearer " + replacement
+    )

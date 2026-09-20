@@ -46,10 +46,21 @@ vehicle when the policy comes into effect.  For instance, you might charge to
 50% during scheduled charging to ensure the car always has plenty of range, but
 charge up to 90% if excess solar production permits.
 
-These limits are GPS-based.  They will be applied to cars at home when the
-policy changes, and to cars which arrive while the policy is in effect.  The
-car's original charge limit is remembered and restored when the car leaves or
-when a new policy does not apply a limit.
+Limit changes require a fresh physical home-charger connection. Before the first
+temporary write, the actual vehicle limit is read and durably recorded in
+`charge-limit-transactions.json`. Repeated changes and process restarts preserve
+that original; the temporary target is never substituted for it.
+
+When the policy releases the limit (`-1`), the exact recorded owner value is
+restored and read back before the recovery record is cleared. Disconnected cars
+retain pending restoration until reconnect. Failed reads, writes, or durable
+storage leave recovery pending. An observed owner change takes precedence and
+is not overwritten. Vehicle APIs lack compare-and-swap, so a simultaneous owner
+change between the final read and write remains an unavoidable race.
+
+Old `settings.json` charge-limit records are untrusted and block new overrides
+until explicitly reconciled with the owner; a possibly corrupt 50% record must
+never be silently accepted as the original.
 
 Acceptable values are 50-100; -1 means not to apply a limit / restore the car's
 original limit.

@@ -406,6 +406,7 @@ def background_tasks_thread(master):
         # in the queue are done.
         master.doneBackgroundTask(task)
 
+
 def urgent_stop_tasks_thread(master):
     while True:
         task = master.getUrgentStop()
@@ -884,7 +885,6 @@ while True:
         if master.gracefulShutdownComplete(now):
             logger.info("Chargers reached safe handoff level; completing shutdown.")
             break
-
 
         if config["config"]["fakeMaster"] == 1:
             # A real master sends 5 copies of linkready1 and linkready2 whenever

@@ -5,6 +5,10 @@
 # Read-only methods retain priority-based retries. State-changing backends own
 # their retry policy so a failed BLE command can fall back to TeslaAPI promptly.
 import logging
+import threading
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from TWCManager.Logging.LoggerFactory import LoggerFactory
 
 logger = LoggerFactory.get_logger("VehiclePriority", "Vehicle")
@@ -22,15 +26,19 @@ class VehiclePriority:
         [
             "car_api_charge",
             "setChargeRate",
+            "applyChargeLimit",
             "startCharging",
             "stopCharging",
-            "applyChargeLimit",
             "wakeVehicle",
+            "setManagedChargeSchedule",
+            "clearManagedChargeSchedule",
+            "getManagedChargeScheduleState",
         ]
     )
 
     def __init__(self, master):
         self.master = master
+        self._schedule_lock = threading.RLock()
         # commandPolicy in config.json is a hard override. When it is not set
         # there, the policy is runtime-configurable from the Settings page and
         # persisted in settings.json.
@@ -81,6 +89,333 @@ class VehiclePriority:
         Example: priority 20 = 2 retries, priority 10 = 1 retry, priority 5 = 0 retries
         """
         return max(0, priority // 10)
+
+    def _scheduleTimezone(self):
+        timezone_name = self.master.settings.get(
+            "managedChargeScheduleTimezone"
+        ) or self.master.config.get("config", {}).get("managedChargeScheduleTimezone")
+        if timezone_name:
+            try:
+                return ZoneInfo(timezone_name)
+            except ZoneInfoNotFoundError:
+                logger.error(
+                    "Unknown managed charge schedule timezone: %s", timezone_name
+                )
+        return datetime.now().astimezone().tzinfo
+
+    def managedScheduleBlocksStart(self, vin, now=None):
+        """Keep managed vehicles stopped outside a confirmed charge window."""
+        vehicle_settings = self.master.settings.get("Vehicles", {}).get(vin, {})
+        if not vehicle_settings.get("managedChargeSchedulingEnabled", False):
+            return False
+        if not self.master.config.get("config", {}).get("respectVehicleSchedule", True):
+            return False
+        schedules = vehicle_settings.get("managedChargeSchedules", {})
+        local_now = now or datetime.now(self._scheduleTimezone())
+        if local_now.tzinfo is not None:
+            local_now = local_now.astimezone(self._scheduleTimezone()).replace(
+                tzinfo=None
+            )
+
+        expired_dates = []
+        for date_key, schedule in list(schedules.items()):
+            try:
+                schedule_day = datetime.strptime(schedule["date"], "%Y-%m-%d").date()
+                start_clock = datetime.strptime(schedule["startTime"], "%H:%M").time()
+                end_clock = datetime.strptime(schedule["endTime"], "%H:%M").time()
+            except (KeyError, TypeError, ValueError):
+                logger.warning(
+                    "Removing invalid managed charge schedule metadata for %s", vin
+                )
+                expired_dates.append(date_key)
+                continue
+
+            start_at = datetime.combine(schedule_day, start_clock)
+            end_at = datetime.combine(schedule_day, end_clock)
+            if end_at <= start_at:
+                end_at += timedelta(days=1)
+            if start_at <= local_now < end_at:
+                return False
+            if end_at <= local_now:
+                expired_dates.append(date_key)
+
+        for date_key in expired_dates:
+            schedules.pop(date_key, None)
+        if expired_dates:
+            self.master.queue_background_task({"cmd": "saveSettings"})
+
+        return True
+
+    def _getVehicleSettings(self, vin):
+        vehicles = self.master.settings.get("Vehicles", {})
+        if vin not in vehicles:
+            raise ValueError("Unknown vehicle VIN")
+        return vehicles[vin]
+
+    @staticmethod
+    def _normalizeScheduleTime(value):
+        try:
+            return datetime.strptime(str(value), "%H:%M").strftime("%H:%M")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Time must use HH:MM in 24-hour format") from exc
+
+    @staticmethod
+    def _vehicleChargeSchedules(vehicle_state):
+        if not isinstance(vehicle_state, dict):
+            return None
+        schedule_state = vehicle_state.get("chargeScheduleState")
+        if not isinstance(schedule_state, dict):
+            return None
+        schedules = schedule_state.get("chargeSchedules", [])
+        return schedules if isinstance(schedules, list) else None
+
+    @staticmethod
+    def _chargeScheduleMatches(
+        schedule, schedule_day, start_time, end_time, latitude, longitude
+    ):
+        if not isinstance(schedule, dict):
+            return False
+        try:
+            expected_day = 1 << ((schedule_day.weekday() + 1) % 7)
+            start_hour, start_minute = map(int, start_time.split(":"))
+            end_hour, end_minute = map(int, end_time.split(":"))
+            expected_start = start_hour * 60 + start_minute
+            expected_end = end_hour * 60 + end_minute
+            return (
+                int(schedule["daysOfWeek"]) == expected_day
+                and schedule.get("startEnabled") is True
+                and int(schedule.get("startTime", 0)) == expected_start
+                and schedule.get("endEnabled") is True
+                and int(schedule.get("endTime", 0)) == expected_end
+                and schedule.get("oneTime") is True
+                and schedule.get("enabled") is True
+                and abs(float(schedule["latitude"]) - latitude) <= 0.001
+                and abs(float(schedule["longitude"]) - longitude) <= 0.001
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    def setManagedChargeScheduleMode(self, vin, enabled):
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean")
+        with self._schedule_lock:
+            vehicle_settings = self._getVehicleSettings(vin)
+            changed = (
+                vehicle_settings.get("managedChargeSchedulingEnabled", False) != enabled
+            )
+            vehicle_settings["managedChargeSchedulingEnabled"] = enabled
+            if changed:
+                self.master.queue_background_task({"cmd": "saveSettings"})
+        return {
+            "vin": vin,
+            "enabled": enabled,
+            "status": "updated" if changed else "unchanged",
+        }
+
+    def _requireHomeChargerConnection(self, vin):
+        """Use live Wall Connector identity, never cached vehicle location."""
+        twc = self.master.getTWCbyVIN(vin)
+        timeout = (
+            self.master.config.get("interfaces", {})
+            .get("RS485", {})
+            .get("slaveTimeout", 26)
+        )
+        if (
+            twc is None
+            or twc.currentVIN != vin
+            or not twc._vehicle_present_for_api_control()
+            or not 0 <= time.time() - twc.timeLastRx < timeout
+        ):
+            raise RuntimeError("Vehicle is not connected to a home Wall Connector")
+
+    def _scheduleOperation(self, vin, method_name, operation):
+        """Retry a whole reconciliation, never a stale individual write."""
+        priority = 100
+        errors = []
+        while priority > 0:
+            name, backend, priority = self.master.getModuleByPriority(
+                "Vehicle", priority
+            )
+            if not backend or not name:
+                break
+            if self._skip_module_for_command(name, method_name):
+                continue
+            if not callable(getattr(backend, "getChargeSchedules", None)):
+                continue
+            self._requireHomeChargerConnection(vin)
+            try:
+                result = operation(backend)
+            except Exception as exc:
+                failures = self.master.stats["moduleFailures"]
+                failures[name] = failures.get(name, 0) + 1
+                errors.append(f"{name}: {exc}")
+                logger.warning(
+                    "Charge schedule reconciliation failed via %s: %s", name, exc
+                )
+                continue
+            successes = self.master.stats["moduleSuccess"]
+            successes[name] = successes.get(name, 0) + 1
+            result["backend"] = name
+            return result
+        detail = "; ".join(errors) or "no permitted schedule backend is available"
+        raise RuntimeError(f"Vehicle charge schedule operation failed ({detail})")
+
+    def _readChargeSchedules(self, backend, vin):
+        self._requireHomeChargerConnection(vin)
+        state = backend.getChargeSchedules(vin)
+        schedules = self._vehicleChargeSchedules(state)
+        if schedules is None:
+            raise RuntimeError("Vehicle charge schedules could not be read")
+        return state, schedules
+
+    @staticmethod
+    def _scheduleIDs(schedules):
+        try:
+            ids = [int(schedule["id"]) for schedule in schedules]
+            if any(schedule_id <= 0 for schedule_id in ids):
+                raise ValueError
+            return ids
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("Vehicle charge schedule has no valid ID") from exc
+
+    def setManagedChargeSchedule(self, vin, schedule_date, start_time, end_time):
+        vehicle_settings = self._getVehicleSettings(vin)
+        try:
+            schedule_day = datetime.strptime(str(schedule_date), "%Y-%m-%d").date()
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Date must use YYYY-MM-DD format") from exc
+        today = datetime.now(self._scheduleTimezone()).date()
+        if schedule_day < today or schedule_day > today + timedelta(days=7):
+            raise ValueError("Schedule date must be within the next seven days")
+        start_time = self._normalizeScheduleTime(start_time)
+        end_time = self._normalizeScheduleTime(end_time)
+        # Equal clocks represent a full day, matching the overnight start guard.
+        try:
+            latitude = float(self.master.settings["homeLat"])
+            longitude = float(self.master.settings["homeLon"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("TWCManager home location is not configured") from exc
+        if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
+            raise ValueError("TWCManager home location is invalid")
+        start_hour, start_minute = map(int, start_time.split(":"))
+        end_hour, end_minute = map(int, end_time.split(":"))
+        desired = {
+            "id": int(time.time()),
+            "daysOfWeek": 1 << ((schedule_day.weekday() + 1) % 7),
+            "startEnabled": True,
+            "startTime": start_hour * 60 + start_minute,
+            "endEnabled": True,
+            "endTime": end_hour * 60 + end_minute,
+            "oneTime": True,
+            "enabled": True,
+            "latitude": latitude,
+            "longitude": longitude,
+        }
+        removed_ids = []
+
+        def matches(schedules):
+            return len(schedules) == 1 and self._chargeScheduleMatches(
+                schedules[0], schedule_day, start_time, end_time, latitude, longitude
+            )
+
+        def reconcile(backend):
+            _, current = self._readChargeSchedules(backend, vin)
+            schedule_ids = self._scheduleIDs(current)
+            unchanged = matches(current)
+            if unchanged:
+                schedule_id = schedule_ids[0]
+            else:
+                for old_id in schedule_ids:
+                    self._requireHomeChargerConnection(vin)
+                    if not backend.removeChargeSchedule(vin, old_id):
+                        raise RuntimeError(
+                            f"Vehicle did not remove charge schedule {old_id}"
+                        )
+                    removed_ids.append(old_id)
+                self._requireHomeChargerConnection(vin)
+                schedule_id = backend.addChargeSchedule(vin, desired)
+                if not schedule_id:
+                    raise RuntimeError("Vehicle did not accept charge schedule command")
+                _, confirmed = self._readChargeSchedules(backend, vin)
+                if not matches(confirmed) or str(confirmed[0].get("id")) != str(
+                    schedule_id
+                ):
+                    raise RuntimeError(
+                        "Vehicle did not confirm exactly one enabled cheap-hours schedule"
+                    )
+            vehicle_settings["managedChargeSchedules"] = {
+                schedule_day.isoformat(): {
+                    "id": schedule_id,
+                    "date": schedule_day.isoformat(),
+                    "startTime": start_time,
+                    "endTime": end_time,
+                }
+            }
+            self.master.queue_background_task({"cmd": "saveSettings"})
+            return {
+                "vin": vin,
+                "date": schedule_day.isoformat(),
+                "scheduleID": schedule_id,
+                "removedSchedules": len(removed_ids),
+                "status": "unchanged" if unchanged and not removed_ids else "updated",
+            }
+
+        with self._schedule_lock:
+            self._requireHomeChargerConnection(vin)
+            # Failed or unconfirmed writes must not permit an unscheduled start.
+            vehicle_settings["managedChargeSchedulingEnabled"] = True
+            vehicle_settings["managedChargeSchedules"] = {}
+            self.master.queue_background_task({"cmd": "saveSettings"})
+            return self._scheduleOperation(vin, "setManagedChargeSchedule", reconcile)
+
+    def clearManagedChargeSchedule(self, vin):
+        vehicle_settings = self._getVehicleSettings(vin)
+        removed_ids = []
+
+        def reconcile(backend):
+            _, current = self._readChargeSchedules(backend, vin)
+            schedule_ids = self._scheduleIDs(current)
+            for schedule_id in schedule_ids:
+                self._requireHomeChargerConnection(vin)
+                if not backend.removeChargeSchedule(vin, schedule_id):
+                    raise RuntimeError(
+                        f"Vehicle did not remove charge schedule {schedule_id}"
+                    )
+                removed_ids.append(schedule_id)
+            if schedule_ids:
+                _, confirmed = self._readChargeSchedules(backend, vin)
+                if confirmed:
+                    raise RuntimeError("Vehicle did not confirm all schedules cleared")
+            return {
+                "vin": vin,
+                "removedScheduleIDs": removed_ids,
+                "status": "cleared",
+            }
+
+        with self._schedule_lock:
+            self._requireHomeChargerConnection(vin)
+            vehicle_settings["managedChargeSchedules"] = {}
+            self.master.queue_background_task({"cmd": "saveSettings"})
+            return self._scheduleOperation(vin, "clearManagedChargeSchedule", reconcile)
+
+    def getManagedChargeScheduleState(self, vin):
+        vehicle_settings = self._getVehicleSettings(vin)
+
+        def read_state(backend):
+            state, _ = self._readChargeSchedules(backend, vin)
+            return {
+                "vin": vin,
+                "enabled": vehicle_settings.get(
+                    "managedChargeSchedulingEnabled", False
+                ),
+                "managedSchedules": vehicle_settings.get("managedChargeSchedules", {}),
+                "vehicleState": state,
+            }
+
+        with self._schedule_lock:
+            return self._scheduleOperation(
+                vin, "getManagedChargeScheduleState", read_state
+            )
 
     def __getattr__(self, name):
         def method(*args, **kwargs):

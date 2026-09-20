@@ -294,6 +294,12 @@ def CreateHTTPHandlerClass(master):
             page += "</li>"
             return page
 
+        def sendJSON(self, status, payload):
+            self.send_response(status)
+            self.send_header("Content-type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
+
         def do_API_GET(self):
             self.debugLogAPI("Starting API GET")
             if self.url.path == "/api/getConfig":
@@ -479,6 +485,24 @@ def CreateHTTPHandlerClass(master):
                 self.end_headers()
 
                 self.wfile.write(str(uuid.getnode()).encode("utf-8"))
+
+            elif self.url.path == "/api/getVehicleChargeSchedules":
+                query = urllib.parse.parse_qs(self.url.query)
+                vin = query.get("vin", [None])[0]
+                vehicle = master.getModuleByName("VehiclePriority")
+                if not vin:
+                    self.sendJSON(400, {"error": "vin query parameter is required"})
+                elif not vehicle:
+                    self.sendJSON(503, {"error": "Vehicle control is unavailable"})
+                else:
+                    try:
+                        data = vehicle.getManagedChargeScheduleState(vin)
+                    except ValueError as exc:
+                        self.sendJSON(400, {"error": str(exc)})
+                    except RuntimeError as exc:
+                        self.sendJSON(503, {"error": str(exc)})
+                    else:
+                        self.sendJSON(200, data)
 
             else:
                 # All other routes missed, return 404
@@ -931,6 +955,102 @@ def CreateHTTPHandlerClass(master):
                     self.wfile.write(
                         json.dumps({"error": "offset is required"}).encode("utf-8")
                     )
+
+            elif self.url.path == "/api/setVehicleChargeSchedule":
+                success, data, error_msg = APIValidator.validate_json(self.post_data)
+                if not success:
+                    self.sendJSON(400, {"error": error_msg})
+                    return
+
+                valid, missing = APIValidator.validate_required_fields(
+                    data, ["vin", "date", "startTime", "endTime"]
+                )
+                if not valid:
+                    self.sendJSON(
+                        400,
+                        {"error": f"Missing required fields: {', '.join(missing)}"},
+                    )
+                    return
+
+                vehicle = master.getModuleByName("VehiclePriority")
+                if not vehicle:
+                    self.sendJSON(503, {"error": "Vehicle control is unavailable"})
+                    return
+
+                try:
+                    result = vehicle.setManagedChargeSchedule(
+                        data["vin"],
+                        data["date"],
+                        data["startTime"],
+                        data["endTime"],
+                    )
+                except ValueError as exc:
+                    self.sendJSON(400, {"error": str(exc)})
+                except RuntimeError as exc:
+                    self.sendJSON(503, {"error": str(exc)})
+                else:
+                    self.sendJSON(200, result)
+
+            elif self.url.path == "/api/clearVehicleChargeSchedule":
+                success, data, error_msg = APIValidator.validate_json(self.post_data)
+                if not success:
+                    self.sendJSON(400, {"error": error_msg})
+                    return
+
+                valid, missing = APIValidator.validate_required_fields(data, ["vin"])
+                if not valid:
+                    self.sendJSON(
+                        400,
+                        {"error": f"Missing required fields: {', '.join(missing)}"},
+                    )
+                    return
+
+                vehicle = master.getModuleByName("VehiclePriority")
+                if not vehicle:
+                    self.sendJSON(503, {"error": "Vehicle control is unavailable"})
+                    return
+
+                try:
+                    result = vehicle.clearManagedChargeSchedule(data["vin"])
+                except ValueError as exc:
+                    self.sendJSON(400, {"error": str(exc)})
+                except RuntimeError as exc:
+                    self.sendJSON(503, {"error": str(exc)})
+                else:
+                    self.sendJSON(200, result)
+
+            elif self.url.path == "/api/setVehicleChargeScheduleMode":
+                success, data, error_msg = APIValidator.validate_json(self.post_data)
+                if not success:
+                    self.sendJSON(400, {"error": error_msg})
+                    return
+
+                valid, missing = APIValidator.validate_required_fields(
+                    data, ["vin", "enabled"]
+                )
+                if not valid:
+                    self.sendJSON(
+                        400,
+                        {"error": f"Missing required fields: {', '.join(missing)}"},
+                    )
+                    return
+                if not isinstance(data["enabled"], bool):
+                    self.sendJSON(400, {"error": "enabled must be a boolean"})
+                    return
+
+                vehicle = master.getModuleByName("VehiclePriority")
+                if not vehicle:
+                    self.sendJSON(503, {"error": "Vehicle control is unavailable"})
+                    return
+
+                try:
+                    result = vehicle.setManagedChargeScheduleMode(
+                        data["vin"], data["enabled"]
+                    )
+                except ValueError as exc:
+                    self.sendJSON(400, {"error": str(exc)})
+                else:
+                    self.sendJSON(200, result)
 
             else:
                 # All other routes missed, return 404

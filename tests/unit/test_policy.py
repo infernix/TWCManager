@@ -11,7 +11,7 @@ from unittest.mock import Mock, MagicMock, patch
 
 class TestPolicyConditionMatching:
     """Test individual condition matching logic."""
-    
+
     @pytest.fixture
     def mock_master(self):
         """Create a mock master object."""
@@ -23,7 +23,7 @@ class TestPolicyConditionMatching:
                 "greenEnergyLimit": 60,
                 "nonScheduledLimit": 50,
             },
-            "policy": {}
+            "policy": {},
         }
         master.settings = {
             "chargeNowAmps": 0,
@@ -38,77 +38,80 @@ class TestPolicyConditionMatching:
         master.getModuleByName = Mock(return_value=Mock())
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     @pytest.fixture
     def policy(self, mock_master):
         """Create a Policy instance with mock master."""
         from TWCManager.Policy.Policy import Policy
+
         return Policy(mock_master)
-    
+
     def test_condition_gt_true(self, policy):
         """Test greater than condition when true."""
         assert policy.doesConditionMatch("10", "gt", "5", False) is True
-    
+
     def test_condition_gt_false(self, policy):
         """Test greater than condition when false."""
         assert policy.doesConditionMatch("5", "gt", "10", False) is False
-    
+
     def test_condition_gte_equal(self, policy):
         """Test greater than or equal when values are equal."""
         assert policy.doesConditionMatch("10", "gte", "10", False) is True
-    
+
     def test_condition_gte_greater(self, policy):
         """Test greater than or equal when first is greater."""
         assert policy.doesConditionMatch("15", "gte", "10", False) is True
-    
+
     def test_condition_gte_less(self, policy):
         """Test greater than or equal when first is less."""
         assert policy.doesConditionMatch("5", "gte", "10", False) is False
-    
+
     def test_condition_lt_true(self, policy):
         """Test less than condition when true."""
         assert policy.doesConditionMatch("5", "lt", "10", False) is True
-    
+
     def test_condition_lt_false(self, policy):
         """Test less than condition when false."""
         assert policy.doesConditionMatch("10", "lt", "5", False) is False
-    
+
     def test_condition_lte_equal(self, policy):
         """Test less than or equal when values are equal."""
         assert policy.doesConditionMatch("10", "lte", "10", False) is True
-    
+
     def test_condition_lte_less(self, policy):
         """Test less than or equal when first is less."""
         assert policy.doesConditionMatch("5", "lte", "10", False) is True
-    
+
     def test_condition_lte_greater(self, policy):
         """Test less than or equal when first is greater."""
         assert policy.doesConditionMatch("15", "lte", "10", False) is False
-    
+
     def test_condition_eq_true(self, policy):
         """Test equality condition when true."""
         assert policy.doesConditionMatch("10", "eq", "10", False) is True
-    
+
     def test_condition_eq_false(self, policy):
         """Test equality condition when false."""
         assert policy.doesConditionMatch("10", "eq", "5", False) is False
-    
+
     def test_condition_ne_true(self, policy):
         """Test not equal condition when true."""
         assert policy.doesConditionMatch("10", "ne", "5", False) is True
-    
+
     def test_condition_ne_false(self, policy):
         """Test not equal condition when false."""
         assert policy.doesConditionMatch("10", "ne", "10", False) is False
-    
+
     def test_condition_false(self, policy):
         """Test false condition always returns false."""
-        assert policy.doesConditionMatch("anything", "false", "anything", False) is False
-    
+        assert (
+            policy.doesConditionMatch("anything", "false", "anything", False) is False
+        )
+
     def test_condition_none(self, policy):
         """Test none condition always returns true."""
         assert policy.doesConditionMatch("anything", "none", "anything", False) is True
-    
+
     def test_condition_invalid(self, policy):
         """Test invalid condition raises ValueError."""
         with pytest.raises(ValueError, match="Unknown condition"):
@@ -117,7 +120,7 @@ class TestPolicyConditionMatching:
 
 class TestPolicyValueMacros:
     """Test policy value macro substitution."""
-    
+
     @pytest.fixture
     def mock_master(self):
         """Create a mock master object."""
@@ -127,7 +130,7 @@ class TestPolicyValueMacros:
                 "chargeNowLimit": 100,
                 "testValue": 42,
             },
-            "policy": {}
+            "policy": {},
         }
         master.settings = {
             "chargeNowAmps": 32,
@@ -137,58 +140,59 @@ class TestPolicyValueMacros:
         master.getModuleByName = Mock(return_value=Mock())
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     @pytest.fixture
     def policy(self, mock_master):
         """Create a Policy instance with mock master."""
         from TWCManager.Policy.Policy import Policy
+
         return Policy(mock_master)
-    
+
     def test_literal_integer(self, policy):
         """Test literal integer values pass through unchanged."""
         assert policy.policyValue(42) == 42
-    
+
     def test_literal_float(self, policy):
         """Test literal float values pass through unchanged."""
         assert policy.policyValue(3.14) == 3.14
-    
+
     def test_literal_zero(self, policy):
         """Test literal zero passes through unchanged."""
         assert policy.policyValue(0) == 0
-    
+
     def test_now_macro(self, policy):
         """Test 'now' macro returns current timestamp."""
         before = time.time()
         result = policy.policyValue("now")
         after = time.time()
         assert before <= result <= after
-    
+
     def test_settings_macro(self, policy):
         """Test settings macro retrieves setting value."""
         assert policy.policyValue("settings.chargeNowAmps") == 32
-    
+
     def test_settings_macro_default(self, policy):
         """Test settings macro returns 0 for missing setting."""
         assert policy.policyValue("settings.nonexistent") == 0
-    
+
     def test_config_macro(self, policy):
         """Test config macro retrieves config value."""
         assert policy.policyValue("config.testValue") == 42
-    
+
     def test_config_macro_default(self, policy):
         """Test config macro returns 0 for missing config."""
         assert policy.policyValue("config.nonexistent") == 0
-    
+
     def test_tm_hour_macro(self, policy):
         """Test tm_hour macro returns current hour."""
         result = policy.policyValue("tm_hour")
         assert 0 <= result <= 23
-    
+
     def test_tm_min_macro(self, policy):
         """Test tm_min macro returns current minute."""
         result = policy.policyValue("tm_min")
         assert 0 <= result <= 59
-    
+
     def test_scheduled_charging_function(self, policy):
         """Test checkScheduledCharging() function call."""
         policy.master.checkScheduledCharging = Mock(return_value=1)
@@ -198,7 +202,7 @@ class TestPolicyValueMacros:
 
 class TestCheckConditions:
     """Test multiple condition checking (AND/OR logic)."""
-    
+
     @pytest.fixture
     def mock_master(self):
         """Create a mock master object."""
@@ -208,34 +212,37 @@ class TestCheckConditions:
         master.getModuleByName = Mock(return_value=Mock())
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     @pytest.fixture
     def policy(self, mock_master):
         """Create a Policy instance with mock master."""
         from TWCManager.Policy.Policy import Policy
+
         return Policy(mock_master)
-    
+
     def test_all_conditions_true_and_logic(self, policy):
         """Test AND logic: all conditions must be true."""
         matches = ["10", "20", "30"]
         conditions = ["gt", "gt", "gt"]
         values = ["5", "10", "20"]
         assert policy.checkConditions(matches, conditions, values, exitOn=False) is True
-    
+
     def test_one_condition_false_and_logic(self, policy):
         """Test AND logic: one false condition fails."""
         matches = ["10", "5", "30"]
         conditions = ["gt", "gt", "gt"]
         values = ["5", "10", "20"]
-        assert policy.checkConditions(matches, conditions, values, exitOn=False) is False
-    
+        assert (
+            policy.checkConditions(matches, conditions, values, exitOn=False) is False
+        )
+
     def test_all_conditions_false_or_logic(self, policy):
         """Test OR logic: all false conditions fail."""
         matches = ["5", "5", "5"]
         conditions = ["gt", "gt", "gt"]
         values = ["10", "10", "10"]
         assert policy.checkConditions(matches, conditions, values, exitOn=True) is False
-    
+
     def test_one_condition_true_or_logic(self, policy):
         """Test OR logic: one true condition succeeds."""
         matches = ["5", "20", "5"]
@@ -246,7 +253,7 @@ class TestCheckConditions:
 
 class TestPolicySelection:
     """Test policy selection and enforcement."""
-    
+
     @pytest.fixture
     def mock_master(self):
         """Create a mock master object."""
@@ -258,7 +265,7 @@ class TestPolicySelection:
                 "greenEnergyLimit": 60,
                 "nonScheduledLimit": 50,
             },
-            "policy": {}
+            "policy": {},
         }
         master.settings = {
             "chargeNowAmps": 0,
@@ -273,128 +280,151 @@ class TestPolicySelection:
         master.setAllowedFlex = Mock()
         master.queue_background_task = Mock()
         return master
-    
+
     @pytest.fixture
     def policy(self, mock_master):
         """Create a Policy instance with mock master."""
         from TWCManager.Policy.Policy import Policy
+
         return Policy(mock_master)
-    
+
     def test_get_policy_by_name_found(self, policy):
         """Test getPolicyByName returns correct policy."""
         result = policy.getPolicyByName("Charge Now")
         assert result is not None
         assert result["name"] == "Charge Now"
-    
+
     def test_get_policy_by_name_not_found(self, policy):
         """Test getPolicyByName returns None for missing policy."""
         result = policy.getPolicyByName("Nonexistent Policy")
         assert result is None
-    
+
     def test_policy_is_green_true(self, policy):
         """Test policyIsGreen returns true for green energy policy."""
         policy.active_policy = "Track Green Energy"
         assert policy.policyIsGreen() is True
-    
+
     def test_policy_is_green_false(self, policy):
         """Test policyIsGreen returns false for non-green policy."""
         policy.active_policy = "Charge Now"
         assert policy.policyIsGreen() is False
-    
+
     def test_policy_is_green_no_active(self, policy):
         """Test policyIsGreen returns false when no policy active."""
         policy.active_policy = None
         assert policy.policyIsGreen() is False
-    
+
     def test_get_active_policy_action_green(self, policy):
         """Test getActivePolicyAction returns 3 for green energy."""
         policy.active_policy = "Track Green Energy"
         assert policy.getActivePolicyAction() == 3
-    
+
     def test_get_active_policy_action_charging(self, policy):
         """Test getActivePolicyAction returns 1 for charging."""
         policy.active_policy = "Charge Now"
         policy.master.settings["chargeNowAmps"] = 32
         assert policy.getActivePolicyAction() == 1
-    
+
     def test_get_active_policy_action_no_charge(self, policy):
         """Test getActivePolicyAction returns 2 for no charge."""
         policy.active_policy = "Non Scheduled Charging"
         policy.master.settings["nonScheduledAmpsMax"] = 0
         assert policy.getActivePolicyAction() == 2
-    
+
     def test_get_active_policy_action_none(self, policy):
         """Test getActivePolicyAction returns None when no policy active."""
         policy.active_policy = None
         assert policy.getActivePolicyAction() is None
-    
-    def test_override_limit(self, policy):
-        """Test overrideLimit sets flag."""
-        policy.limitOverride = False
-        policy.overrideLimit()
-        assert policy.limitOverride is True
-    
-    def test_clear_override(self, policy):
-        """Test clearOverride clears flag."""
-        policy.limitOverride = True
-        policy.clearOverride()
-        assert policy.limitOverride is False
+
+    def test_prolonged_stop_fallback_clears_when_charging_resumes(self, policy):
+        from datetime import datetime, timedelta
+        from TWCManager.TWCMaster import TWCMaster
+
+        policy.master.getModuleByName.return_value.getCarApiVehicles.return_value = []
+
+        master = TWCMaster.__new__(TWCMaster)
+        master.settings = {"chargeStopMode": 1}
+        master.stopTimeout = datetime.max
+        master.queueUrgentStop = Mock()
+        master.delete_background_task = Mock()
+        master.delete_background_task_by_key = Mock()
+        master.getModuleByName = Mock(return_value=policy)
+        rule = {"name": "Stop", "charge_amps": 0}
+        policy.enforcePolicy(rule)
+        policy.master.getMaxAmpsToDivideAmongSlaves.return_value = 0
+        policy.master.getModuleByName.return_value.minBatteryLevelAtHome = 51
+
+        master.stopCarsCharging("VIN")
+        assert not policy.limitOverride
+        master.stopTimeout = datetime.now() - timedelta(seconds=1)
+        master.stopCarsCharging("VIN")
+        policy.enforcePolicy(rule)
+        policy.master.queue_background_task.assert_any_call(
+            {"cmd": "applyChargeLimit", "limit": 50}
+        )
+
+        policy.master.queue_background_task.reset_mock()
+        policy.master.getMaxAmpsToDivideAmongSlaves.return_value = 16
+        policy.enforcePolicy(rule)
+        assert not policy.limitOverride
+        policy.master.queue_background_task.assert_any_call(
+            {"cmd": "applyChargeLimit", "limit": -1}
+        )
 
 
 class TestPolicyInitialization:
     """Test policy initialization and configuration."""
-    
+
     def test_default_policy_loaded(self):
         """Test default policy is loaded when no config provided."""
         from TWCManager.Policy.Policy import Policy
+
         master = Mock()
         master.config = {"config": {}, "policy": {}}
         master.settings = {}
         master.getModuleByName = Mock(return_value=Mock())
         master.getModulesByType = Mock(return_value=[])
-        
+
         policy = Policy(master)
-        
+
         assert len(policy.charge_policy) > 0
         assert policy.charge_policy[0]["name"] == "Charge Now"
-    
+
     def test_policy_check_interval_default(self):
         """Test default policy check interval."""
         from TWCManager.Policy.Policy import Policy
+
         master = Mock()
         master.config = {"config": {}, "policy": {}}
         master.settings = {}
         master.getModuleByName = Mock(return_value=Mock())
         master.getModulesByType = Mock(return_value=[])
-        
+
         policy = Policy(master)
-        
+
         assert policy.policyCheckInterval == 30
-    
+
     def test_policy_check_interval_custom(self):
         """Test custom policy check interval from config."""
         from TWCManager.Policy.Policy import Policy
+
         master = Mock()
         master.config = {
             "config": {},
-            "policy": {
-                "engine": {
-                    "policyCheckInterval": 60
-                }
-            }
+            "policy": {"engine": {"policyCheckInterval": 60}},
         }
         master.settings = {}
         master.getModuleByName = Mock(return_value=Mock())
         master.getModulesByType = Mock(return_value=[])
-        
+
         policy = Policy(master)
-        
+
         assert policy.policyCheckInterval == 60
 
 
 class TestPolicyThrottling:
     """Test policy check throttling."""
-    
+
     @pytest.fixture
     def mock_master(self):
         """Create a mock master object."""
@@ -407,46 +437,47 @@ class TestPolicyThrottling:
         master.setAllowedFlex = Mock()
         master.queue_background_task = Mock()
         return master
-    
+
     @pytest.fixture
     def policy(self, mock_master):
         """Create a Policy instance with mock master."""
         from TWCManager.Policy.Policy import Policy
+
         return Policy(mock_master)
-    
+
     def test_apply_policy_immediately(self, policy):
         """Test applyPolicyImmediately resets throttle."""
         policy.lastPolicyCheck = time.time()
         policy.applyPolicyImmediately()
         assert policy.lastPolicyCheck == 0
-    
+
     def test_policy_check_throttled(self, policy):
         """Test policy check is throttled within interval."""
         policy.policyCheckInterval = 30
         policy.lastPolicyCheck = time.time()
         policy.active_policy = "Charge Now"
-        
+
         # Should return early without checking
         policy.setChargingPerPolicy()
-        
+
         # setMaxAmpsToDivideAmongSlaves should not be called
         policy.master.setMaxAmpsToDivideAmongSlaves.assert_not_called()
-    
+
     def test_policy_check_not_throttled(self, policy):
         """Test policy check runs after throttle interval."""
         policy.policyCheckInterval = 0
         policy.lastPolicyCheck = 0
         policy.active_policy = None
-        
+
         policy.setChargingPerPolicy()
-        
+
         # Should have called setMaxAmpsToDivideAmongSlaves
         assert policy.master.setMaxAmpsToDivideAmongSlaves.called
 
 
 class TestPolicyEdgeCases:
     """Test suite for policy edge cases."""
-    
+
     @pytest.fixture
     def mock_master(self):
         """Create a mock master object."""
@@ -471,78 +502,83 @@ class TestPolicyEdgeCases:
         master.getModuleByName = Mock(return_value=mock_tesla_api)
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     @pytest.fixture
     def policy(self, mock_master):
         """Create a Policy instance for testing."""
         from TWCManager.Policy.Policy import Policy
+
         return Policy(mock_master)
-    
+
     def test_policy_with_zero_amps(self, policy):
         """Test policy handles zero amperage correctly."""
         policy.master.settings["chargeNowAmps"] = 0
         policy.master.settings["scheduledAmpsMax"] = 0
         policy.master.settings["nonScheduledAmpsMax"] = 0
-        
+
         policy.setChargingPerPolicy()
-        
+
         # Should set max amps to 0
         policy.master.setMaxAmpsToDivideAmongSlaves.assert_called()
-    
+
     def test_policy_with_maximum_amps(self, policy):
         """Test policy handles maximum amperage."""
         policy.master.settings["chargeNowAmps"] = 80
-        
+
         policy.setChargingPerPolicy()
-        
+
         policy.master.setMaxAmpsToDivideAmongSlaves.assert_called()
-    
+
     def test_policy_with_negative_amps_ignored(self, policy):
         """Test policy ignores negative amperage values."""
         policy.master.settings["chargeNowAmps"] = -32
-        
+
         policy.setChargingPerPolicy()
-        
+
         # Should handle gracefully
         assert policy.master.setMaxAmpsToDivideAmongSlaves.called
-    
+
     def test_policy_rapid_changes(self, policy):
         """Test policy handles rapid amperage changes."""
         for amps in [0, 12, 24, 32, 16, 8, 0]:
             policy.master.settings["chargeNowAmps"] = amps
             policy.policyCheckInterval = 0
             policy.lastPolicyCheck = 0
-            
+
             policy.setChargingPerPolicy()
-        
+
         # Should have been called multiple times
         assert policy.master.setMaxAmpsToDivideAmongSlaves.call_count >= 7
-    
+
     def test_policy_with_expired_charge_now(self, policy):
         """Test policy handles expired chargeNow."""
         import time
+
         policy.master.settings["chargeNowAmps"] = 32
         policy.master.settings["chargeNowTimeEnd"] = time.time() - 3600  # 1 hour ago
-        
+
         policy.setChargingPerPolicy()
-        
+
         # Should still process
         assert policy.master.setMaxAmpsToDivideAmongSlaves.called
-    
+
     def test_policy_with_future_charge_now(self, policy):
         """Test policy handles future chargeNow."""
         import time
+
         policy.master.settings["chargeNowAmps"] = 32
-        policy.master.settings["chargeNowTimeEnd"] = time.time() + 3600  # 1 hour from now
-        
+        policy.master.settings["chargeNowTimeEnd"] = (
+            time.time() + 3600
+        )  # 1 hour from now
+
         policy.setChargingPerPolicy()
-        
+
         assert policy.master.setMaxAmpsToDivideAmongSlaves.called
 
 
 class TestPolicyIntegration:
     """Test suite for policy integration scenarios."""
-    
+
     @pytest.fixture
     def mock_master(self):
         """Create a mock master object."""
@@ -568,53 +604,54 @@ class TestPolicyIntegration:
         master.getModuleByName = Mock(return_value=mock_tesla_api)
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     @pytest.fixture
     def policy(self, mock_master):
         """Create a Policy instance for testing."""
         from TWCManager.Policy.Policy import Policy
+
         return Policy(mock_master)
-    
+
     def test_policy_charge_now_overrides_scheduled(self, policy):
         """Test that chargeNow overrides scheduled charging."""
         policy.master.settings["chargeNowAmps"] = 32
         policy.master.settings["scheduledAmpsMax"] = 16
-        
+
         policy.setChargingPerPolicy()
-        
+
         # chargeNow should take precedence
         assert policy.master.setMaxAmpsToDivideAmongSlaves.called
-    
+
     def test_policy_scheduled_overrides_nonscheduled(self, policy):
         """Test that scheduled charging overrides non-scheduled."""
         policy.master.settings["scheduledAmpsMax"] = 24
         policy.master.settings["nonScheduledAmpsMax"] = 12
-        
+
         policy.setChargingPerPolicy()
-        
+
         assert policy.master.setMaxAmpsToDivideAmongSlaves.called
-    
+
     def test_policy_respects_wiring_limits(self, policy):
         """Test that policy respects wiring amperage limits."""
         policy.master.settings["chargeNowAmps"] = 200  # Exceeds limit
         policy.master.config["config"]["wiringMaxAmpsAllTWCs"] = 80
-        
+
         policy.setChargingPerPolicy()
-        
+
         # Should still be called but with limited value
         assert policy.master.setMaxAmpsToDivideAmongSlaves.called
-    
+
     def test_policy_multiple_calls_consistent(self, policy):
         """Test that multiple policy calls are consistent."""
         policy.master.settings["chargeNowAmps"] = 32
         policy.policyCheckInterval = 0
-        
+
         call_counts = []
         for _ in range(3):
             policy.lastPolicyCheck = 0
             policy.setChargingPerPolicy()
             call_counts.append(policy.master.setMaxAmpsToDivideAmongSlaves.call_count)
-        
+
         # Call count should increase consistently
         assert call_counts[1] > call_counts[0]
         assert call_counts[2] > call_counts[1]
@@ -622,7 +659,7 @@ class TestPolicyIntegration:
 
 class TestPolicyThrottling:
     """Test suite for policy throttling mechanism."""
-    
+
     @pytest.fixture
     def mock_master(self):
         """Create a mock master object."""
@@ -647,50 +684,58 @@ class TestPolicyThrottling:
         master.getModuleByName = Mock(return_value=mock_tesla_api)
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     @pytest.fixture
     def policy(self, mock_master):
         """Create a Policy instance for testing."""
         from TWCManager.Policy.Policy import Policy
+
         return Policy(mock_master)
-    
+
     def test_policy_throttle_interval_respected(self, policy):
         """Test that policy throttle interval is respected."""
         import time
+
         policy.policyCheckInterval = 30
         policy.lastPolicyCheck = time.time()
-        
+
         initial_call_count = policy.master.setMaxAmpsToDivideAmongSlaves.call_count
-        
+
         policy.setChargingPerPolicy()
-        
+
         # Should not have called setMaxAmpsToDivideAmongSlaves due to throttle
-        assert policy.master.setMaxAmpsToDivideAmongSlaves.call_count == initial_call_count
-    
+        assert (
+            policy.master.setMaxAmpsToDivideAmongSlaves.call_count == initial_call_count
+        )
+
     def test_policy_throttle_reset_on_immediate_apply(self, policy):
         """Test that applyPolicyImmediately resets throttle and applies policy."""
         import time
+
         policy.policyCheckInterval = 30
         policy.lastPolicyCheck = time.time() - 10  # 10 seconds ago
-        
+
         initial_call_count = policy.master.setMaxAmpsToDivideAmongSlaves.call_count
-        
+
         policy.applyPolicyImmediately()
-        
+
         # Policy should have been applied immediately despite throttle
-        assert policy.master.setMaxAmpsToDivideAmongSlaves.call_count > initial_call_count
+        assert (
+            policy.master.setMaxAmpsToDivideAmongSlaves.call_count > initial_call_count
+        )
         # lastPolicyCheck should be updated to current time after applying
         assert policy.lastPolicyCheck > 0
-    
+
     def test_policy_zero_throttle_interval(self, policy):
         """Test policy with zero throttle interval."""
         policy.policyCheckInterval = 0
         policy.lastPolicyCheck = 0
-        
-        initial_call_count = policy.master.setMaxAmpsToDivideAmongSlaves.call_count
-        
-        policy.setChargingPerPolicy()
-        
-        # Should have called immediately
-        assert policy.master.setMaxAmpsToDivideAmongSlaves.call_count > initial_call_count
 
+        initial_call_count = policy.master.setMaxAmpsToDivideAmongSlaves.call_count
+
+        policy.setChargingPerPolicy()
+
+        # Should have called immediately
+        assert (
+            policy.master.setMaxAmpsToDivideAmongSlaves.call_count > initial_call_count
+        )

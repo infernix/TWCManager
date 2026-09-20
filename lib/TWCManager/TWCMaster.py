@@ -34,6 +34,7 @@ class TWCMaster:
     debugOutputToFile = False
     generationValues = {}
     lastChargeLimitApplied = 0
+    stopTimeout = datetime.max
     lastkWhMessage = time.time()
     lastkWhPoll = 0
     lastTeslaTokenRefreshCheck = 0
@@ -70,7 +71,6 @@ class TWCMaster:
     slaveTWCs = {}
     slaveTWCRoundRobin = []
     stats = {"moduleDispatch": {}, "moduleFailures": {}, "moduleSuccess": {}}
-    stopTimeout = datetime.max
     spikeAmpsToCancel6ALimit = 16
     subtractChargerLoad = False
     treatGenerationAsGridDelivery = False
@@ -108,6 +108,9 @@ class TWCMaster:
         self.backgroundTaskSequence = 0
         self.urgentStopQueue = queue.Queue()
         self.urgentStopTasks = {}
+        self.chargeLimitLock = threading.Lock()
+        self.stopTimeout = datetime.max
+        self.lastChargeLimitApplied = 0
         self.settings = {
             "chargeNowAmps": 0,
             "chargeStopMode": "1",
@@ -169,9 +172,7 @@ class TWCMaster:
             return 0
 
     def cancelStopCarsCharging(self, vin=None):
-        self.delete_background_task(
-            {"cmd": "charge", "charge": False, "vin": vin}
-        )
+        self.delete_background_task({"cmd": "charge", "charge": False, "vin": vin})
         self.cancelVehicleStop(vin)
 
     def checkForUpdates(self):
@@ -1059,18 +1060,6 @@ class TWCMaster:
         amps = max(min(newOffer, availableA / self.getRealPowerFactor(availableA)), 0)
         return round(amps, 2)
 
-    def getNormalChargeLimit(self, ID):
-        if "chargeLimits" in self.settings and str(ID) in self.settings["chargeLimits"]:
-            result = self.settings["chargeLimits"][str(ID)]
-            if type(result) is int:
-                result = (result, 0)
-            if result[0] is None:
-                result[0] = 0
-            if result[1] is None:
-                result[1] = 0
-            return (True, result[0], result[1])
-        return (False, None, None)
-
     def getSlaveByID(self, twcid):
         return self.slaveTWCs[twcid]
 
@@ -1574,11 +1563,6 @@ class TWCMaster:
         else:
             logger.warning("Tried to released module %s that was not loaded", module)
 
-    def removeNormalChargeLimit(self, ID):
-        if "chargeLimits" in self.settings and str(ID) in self.settings["chargeLimits"]:
-            del self.settings["chargeLimits"][str(ID)]
-            self.queue_background_task({"cmd": "saveSettings"})
-
     def resetChargeNowAmps(self):
         # Sets chargeNowAmps back to zero, so we follow the green energy
         # tracking again
@@ -1611,12 +1595,122 @@ class TWCMaster:
                 slaveTWC.lastVINQuery = 0
                 slaveTWC.vinQueryAttempt = 0
 
-    def saveNormalChargeLimit(self, ID, outsideLimit, lastApplied):
-        if not "chargeLimits" in self.settings:
-            self.settings["chargeLimits"] = dict()
+    def applyChargeLimitTransaction(self, vin, target, read_limit, write_limit):
+        """Apply a temporary limit without losing the freshly observed owner limit.
 
-        self.settings["chargeLimits"][str(ID)] = (outsideLimit, lastApplied)
-        self.queue_background_task({"cmd": "saveSettings"})
+        A separate durable journal avoids races with queued settings/token saves.
+        Callbacks must bypass caches; failed/uncertain writes retain their journal.
+        Legacy settings records are deliberately not trusted as owner originals.
+        """
+        if target != -1 and (type(target) is not int or not 50 <= target <= 100):
+            return False
+        with self.chargeLimitLock:
+            path = os.path.join(
+                self.config["config"]["settingsPath"], "charge-limit-transactions.json"
+            )
+            try:
+                try:
+                    with open(path) as source:
+                        journal = json.load(source)
+                except FileNotFoundError:
+                    journal = {}
+                if not isinstance(journal, dict):
+                    raise ValueError("Invalid charge-limit journal")
+                key = str(vin)
+                record = journal.get(key)
+                if record is not None:
+                    if (
+                        not isinstance(record, dict)
+                        or record.get("version") != 1
+                        or type(record.get("original")) is not int
+                        or not 50 <= record["original"] <= 100
+                        or not isinstance(record.get("expected"), list)
+                        or not record["expected"]
+                        or any(
+                            type(value) is not int or not 50 <= value <= 100
+                            for value in record["expected"]
+                        )
+                    ):
+                        raise ValueError("Untrusted charge-limit transaction")
+                elif target == -1:
+                    return not bool(self.settings.get("chargeLimits"))
+                elif self.settings.get("chargeLimits"):
+                    logger.warning(
+                        "Legacy charge limits require owner reconciliation before overrides"
+                    )
+                    return False
+
+                live = read_limit()
+                if type(live) is not int or not 50 <= live <= 100:
+                    return False
+                if record is not None:
+                    # An observed owner change wins for the whole override episode.
+                    # Keep a tombstone until policy releases the temporary limit.
+                    if record.get("owner_override") or live not in record["expected"]:
+                        if target == -1:
+                            del journal[key]
+                        else:
+                            record["owner_override"] = True
+                        return self._saveChargeLimitJournal(path, journal)
+                    if target == -1 and live == record["original"]:
+                        del journal[key]
+                        return self._saveChargeLimitJournal(path, journal)
+                if target == live:
+                    return True
+                if record is None:
+                    record = {"version": 1, "original": live, "expected": [live]}
+                    journal[key] = record
+                desired = record["original"] if target == -1 else target
+                # Save both sides of an uncertain write. Never replace original.
+                record["expected"] = list(dict.fromkeys([live, desired]))
+                if not self._saveChargeLimitJournal(path, journal):
+                    return False
+                # Re-read after persistence, immediately before mutation. A human
+                # adjustment during fsync must not be overwritten either.
+                before_write = read_limit()
+                if type(before_write) is not int or not 50 <= before_write <= 100:
+                    return False
+                if before_write != live:
+                    record["owner_override"] = True
+                    self._saveChargeLimitJournal(path, journal)
+                    return False
+                if not write_limit(desired):
+                    return False
+                verified = read_limit()
+                if type(verified) is not int or verified != desired:
+                    return False
+                if target == -1:
+                    del journal[key]
+                else:
+                    record["expected"] = [desired]
+                return self._saveChargeLimitJournal(path, journal)
+            except Exception:
+                logger.exception(
+                    "Charge-limit transaction failed for %s; retaining recovery state",
+                    vin,
+                )
+                return False
+
+    def _saveChargeLimitJournal(self, path, journal):
+        """Durably replace the journal before permitting any vehicle mutation."""
+        temporary = path + ".tmp"
+        try:
+            with open(temporary, "w") as destination:
+                json.dump(journal, destination)
+                destination.flush()
+                os.fsync(destination.fileno())
+            os.replace(temporary, path)
+            descriptor = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            return True
+        except (OSError, TypeError, ValueError):
+            logger.exception(
+                "Cannot durably save charge-limit recovery state; refusing mutation"
+            )
+            return False
 
     def saveSettings(self):
         # Saves the volatile application settings (such as charger timings,
@@ -1983,18 +2077,15 @@ class TWCMaster:
     def startCarsCharging(self, vin=None):
         # This function is the opposite functionality to the stopCarsCharging function
         # below
+        self.stopTimeout = datetime.max
+        self.getModuleByName("Policy").clearOverride()
         stopMode = int(self.settings.get("chargeStopMode", 1))
         if stopMode == 1:
-            self.queue_background_task(
-                {"cmd": "charge", "charge": True, "vin": vin}
-            )
-            self.getModuleByName("Policy").clearOverride()
+            self.queue_background_task({"cmd": "charge", "charge": True, "vin": vin})
         elif stopMode == 2:
             self.settings["respondToSlaves"] = 1
         elif stopMode == 3:
-            self.queue_background_task(
-                {"cmd": "charge", "charge": True, "vin": vin}
-            )
+            self.queue_background_task({"cmd": "charge", "charge": True, "vin": vin})
 
     def stopCarsCharging(self, vin=None):
         # This is called by components (mainly TWCSlave) who want to signal to us to
@@ -2009,12 +2100,8 @@ class TWCMaster:
         stopMode = int(self.settings.get("chargeStopMode", 1))
         if stopMode == 1:
             if vin:
-                self.delete_background_task_by_key(
-                    {"cmd": "setChargeRate", "vin": vin}
-                )
-            self.delete_background_task(
-                {"cmd": "charge", "charge": True, "vin": vin}
-            )
+                self.delete_background_task_by_key({"cmd": "setChargeRate", "vin": vin})
+            self.delete_background_task({"cmd": "charge", "charge": True, "vin": vin})
             self.queueUrgentStop(vin)
             if self.stopTimeout == datetime.max:
                 self.stopTimeout = datetime.now() + timedelta(seconds=10)

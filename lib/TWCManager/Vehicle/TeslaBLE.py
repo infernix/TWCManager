@@ -10,6 +10,7 @@ from pathlib import Path
 import signal
 import shutil
 import subprocess
+import threading
 import time
 from TWCManager.Logging.LoggerFactory import LoggerFactory
 
@@ -110,13 +111,9 @@ class TeslaBLE:
         )
 
         # Retry statistics tracking
+        self._command_lock = threading.RLock()
         self.retry_stats = {}
 
-        # Per-VIN flag: True once we've successfully applied a charge limit.
-        # Prevents re-sending on every poll cycle.
-        self._stopTryingToApplyLimit = {}
-        # Track the last-applied limit per VIN to allow changing limits
-        self._lastAppliedChargeLimit = {}
         # Per-VIN flag: True once car confirmed already in desired charge state
         self._stopAskingToStartCharging = {}
 
@@ -166,13 +163,16 @@ class TeslaBLE:
             logger.info(f"tesla-control binary found at: {self.binaryPath}")
 
     def _scheduleBlocksStart(self, vin):
-        # Don't override the car's own Scheduled Charging / Departure timer
-        # with a BLE start command (see TeslaAPI.car_api_charge for the
-        # API-side equivalent). Schedule state comes from the TeslaAPI module;
-        # without it (BLE-only installs) we have no schedule data and allow
-        # the command.
+        # Don't override the car's own Scheduled Charging / Departure timer.
         if not self.master.config["config"].get("respectVehicleSchedule", True):
             return False
+
+        vehicle_settings = self.master.settings.get("Vehicles", {}).get(vin, {})
+        if vehicle_settings.get("managedChargeSchedulingEnabled", False):
+            priority = self.master.getModuleByName("VehiclePriority")
+            return not priority or priority.managedScheduleBlocksStart(vin) is True
+
+        # Legacy schedule state is still supplied by TeslaAPI when configured.
         teslaapi = self.master.getModuleByName("TeslaAPI")
         if not teslaapi:
             return False
@@ -180,6 +180,18 @@ class TeslaBLE:
             return teslaapi.vehicleScheduledChargingPending(vin)
         except Exception:
             return False
+
+    def _logScheduleBlock(self, vin):
+        now = time.time()
+        log_times = getattr(self, "_scheduleBlockLogTimes", None)
+        if log_times is None:
+            log_times = self._scheduleBlockLogTimes = {}
+        if now - log_times.get(vin, 0) < 300:
+            return
+        log_times[vin] = now
+        logger.info(
+            f"{vin} is waiting on its in-car charging schedule; not sending BLE start"
+        )
 
     def _isVehicleStopPending(self, vin):
         return (
@@ -236,9 +248,7 @@ class TeslaBLE:
                         )
                         return True
                     if self._scheduleBlocksStart(vin):
-                        logger.info(
-                            f"{vin} is waiting on its in-car charging schedule; not sending BLE start"
-                        )
+                        self._logScheduleBlock(vin)
                         return True
                     success = self.startCharging(vin)
                     logger.info(
@@ -280,9 +290,7 @@ class TeslaBLE:
                                 skipped_count += 1
                                 continue
                             if self._scheduleBlocksStart(vehicle):
-                                logger.info(
-                                    f"{vehicle} is waiting on its in-car charging schedule; not sending BLE start"
-                                )
+                                self._logScheduleBlock(vehicle)
                                 skipped_count += 1
                                 continue
                             attempted_count += 1
@@ -510,14 +518,15 @@ class TeslaBLE:
         # Accept either a VIN string or a vehicle object with a .VIN attribute
         if hasattr(vin, "VIN"):
             vin = vin.VIN
-        return self._execute_with_retry(
-            self._sendCommand_internal,
-            vin,
-            command,
-            args,
-            timeout,
-            retries=retries,
-        )
+        with self._command_lock:
+            return self._execute_with_retry(
+                self._sendCommand_internal,
+                vin,
+                command,
+                args,
+                timeout,
+                retries=retries,
+            )
 
     def _sendCommand_internal(self, vin, command, args=None, timeout=None):
         """
@@ -567,7 +576,10 @@ class TeslaBLE:
                 command_string.insert(0, "nsenter --net=/rootns/net ")
 
             if args:
-                command_string.append(str(args))
+                if isinstance(args, (list, tuple)):
+                    command_string.extend(str(arg) for arg in args)
+                else:
+                    command_string.append(str(args))
 
             # Use improved timeout handling with process group management
             commandTimeout = self.commandTimeout if timeout is None else timeout
@@ -585,7 +597,13 @@ class TeslaBLE:
                     f"BLE command '{command}' timed out after {commandTimeout}s"
                 )
                 return None
-            output = stderr.decode("utf-8") if stderr else ""
+            stdout_output = (
+                stdout.decode("utf-8", errors="replace").strip() if stdout else ""
+            )
+            stderr_output = (
+                stderr.decode("utf-8", errors="replace").strip() if stderr else ""
+            )
+            output = "\n".join(part for part in (stdout_output, stderr_output) if part)
 
             if return_code != 0:
                 if self._is_already_satisfied(output):
@@ -642,9 +660,7 @@ class TeslaBLE:
                         f"Wake command may have failed for {vehicle_vin}, proceeding with charge rate"
                     )
 
-                ret = self.sendCommand(
-                    vehicle_vin, "charging-set-amps", charge_rate
-                )
+                ret = self.sendCommand(vehicle_vin, "charging-set-amps", charge_rate)
                 if ret is None:
                     logger.error(
                         f"Failed to send charging-set-amps command to {vehicle_vin}"
@@ -712,129 +728,35 @@ class TeslaBLE:
             return False
 
     def applyChargeLimit(self, limit, checkArrival=False, checkDeparture=False):
-        """
-        Apply charge limit to vehicle(s) via BLE.
-        Args:
-            limit: Charge limit percentage (50-100), or -1 to restore to pre-TWCManager default
-            checkArrival: Ignored (BLE doesn't poll state)
-            checkDeparture: Ignored (BLE doesn't poll state)
-        Returns True on success, False on failure.
-        """
-        try:
-            if limit != -1 and (limit < 50 or limit > 100):
-                logger.error(
-                    f"Invalid charge limit {limit}%; must be 50-100 or -1 to restore"
-                )
-                return False
-
-            if not self.master.settings.get("Vehicles"):
-                logger.error("No vehicles configured for charge limit")
-                return False
-
-            logger.debug(
-                f"Applying charge limit {limit}{'% to all vehicles' if limit != -1 else ' (restore default) to all vehicles'}"
-            )
-
-            success_count = 0
-            attempted_count = 0
-            skipped_count = 0
-            total_vehicles = len(self.master.settings["Vehicles"])
-
-            for vehicle_vin in self.master.settings["Vehicles"].keys():
-                try:
-                    # Skip if we've already successfully applied this exact limit to this vehicle
-                    if (
-                        self._stopTryingToApplyLimit.get(vehicle_vin)
-                        and self._lastAppliedChargeLimit.get(vehicle_vin) == limit
-                    ):
-                        logger.debug(
-                            f"Not re-attempting apply charge limit {limit}% for {vehicle_vin}: already applied"
-                        )
-                        skipped_count += 1
-                        continue
-
-                    # Retrieve saved normal charge limit (outside TWCManager management)
-                    has_saved, outside_limit, last_applied = (
-                        self.master.getNormalChargeLimit(vehicle_vin)
-                    )
-
-                    if limit == -1:
-                        # Restore to the pre-TWCManager default
-                        if has_saved and outside_limit is not None:
-                            target_limit = outside_limit
-                            logger.debug(
-                                f"Restoring {vehicle_vin} to normal charge limit {target_limit}%"
-                            )
-                        else:
-                            # No saved limit; skip this vehicle
-                            logger.debug(
-                                f"No saved normal charge limit for {vehicle_vin}; skipping restore"
-                            )
-                            skipped_count += 1
-                            continue
-                    else:
-                        target_limit = limit
-
-                    attempted_count += 1
-
-                    # Wake vehicle first - don't fail if wake fails, but log it
-                    wake_result = self.wakeVehicle(vehicle_vin)
-                    if not wake_result:
-                        logger.warning(
-                            f"Wake command may have failed for {vehicle_vin}, proceeding with charge limit"
-                        )
-
-                    ret = self.sendCommand(
-                        vehicle_vin, "charging-set-limit", target_limit
-                    )
-                    if ret is not None and self.parseCommandOutput(ret):
-                        success_count += 1
-                        if limit == -1:
-                            # Restore: remove the flag and saved limit
-                            self._stopTryingToApplyLimit.pop(vehicle_vin, None)
-                            self._lastAppliedChargeLimit.pop(vehicle_vin, None)
-                            self.master.removeNormalChargeLimit(vehicle_vin)
-                            logger.info(
-                                f"Restored {vehicle_vin} to charge limit {target_limit}%"
-                            )
-                        else:
-                            # Apply: set the flag and remember this limit
-                            self._stopTryingToApplyLimit[vehicle_vin] = True
-                            self._lastAppliedChargeLimit[vehicle_vin] = limit
-                            self.master.saveNormalChargeLimit(
-                                vehicle_vin,
-                                outside_limit if has_saved else target_limit,
-                                limit,
-                            )
-                            logger.info(
-                                f"Set {vehicle_vin} to charge limit {target_limit}%"
-                            )
-                    else:
-                        logger.warning(
-                            f"Set charge limit {target_limit}% failed for vehicle {vehicle_vin}"
-                        )
-                except Exception as e:
-                    logger.error(
-                        f"applyChargeLimit exception for vehicle {vehicle_vin}: {e}"
-                    )
-                    continue
-
-            # Only log if commands were actually attempted
-            if attempted_count > 0:
-                logger.info(
-                    f"Apply charge limit {limit}% result: {success_count}/{attempted_count} attempted vehicles succeeded"
-                    + (f", {skipped_count} skipped" if skipped_count > 0 else "")
-                )
-                overall_success = success_count > 0
-            else:
-                # All vehicles skipped; that's a successful handling
-                overall_success = True
-
-            return overall_success
-
-        except Exception as e:
-            logger.error(f"applyChargeLimit exception: {e}")
+        if isinstance(limit, bool) or not isinstance(limit, int):
             return False
+        if limit != -1 and not 50 <= limit <= 100:
+            return False
+        success = True
+        handled = False
+        for vin in self.master.settings.get("Vehicles", {}):
+            # A wallbox VIN is physical proof of presence at home. Do not wake
+            # every known car or discard recovery state when a car disconnects.
+            if self.master.getTWCbyVIN(vin) is None:
+                continue
+
+            handled = True
+
+            def read_limit():
+                state = self.get_charge_state(vin)
+                return state.get("chargeLimit") if state else None
+
+            def write_limit(target):
+                if self.master.getTWCbyVIN(vin) is None:
+                    return False
+                output = self.sendCommand(vin, "charging-set-limit", target)
+                return self.parseCommandOutput(output, include_disconnected=False)
+
+            if not self.master.applyChargeLimitTransaction(
+                vin, limit, read_limit, write_limit
+            ):
+                success = False
+        return success and handled
 
     def startCharging(self, vin):
         try:
@@ -843,6 +765,9 @@ class TeslaBLE:
                     f"Skipping BLE charge start for {vin} while stop is pending"
                 )
                 return False
+            if self._scheduleBlocksStart(vin) is True:
+                self._logScheduleBlock(vin)
+                return True
             logger.debug(f"Starting charging for vehicle {vin}")
 
             # Wake vehicle first - don't fail if wake fails, but log it
@@ -862,9 +787,7 @@ class TeslaBLE:
             # If the car reported it is already charging, record that so
             # car_api_charge won't re-send the command next cycle. A disconnected
             # vehicle cannot satisfy a start request.
-            if success and self._is_already_satisfied(
-                ret, include_disconnected=False
-            ):
+            if success and self._is_already_satisfied(ret, include_disconnected=False):
                 self._stopAskingToStartCharging[vin] = True
                 logger.info(
                     "BLE: %s already in desired charge state; will not re-request" % vin
@@ -992,6 +915,10 @@ class TeslaBLE:
 
     def _fetch_state_json(self, vin, state_type):
         """Run `tesla-control state STATE_TYPE` and return parsed JSON dict, or None."""
+        with self._command_lock:
+            return self._fetch_state_json_unlocked(vin, state_type)
+
+    def _fetch_state_json_unlocked(self, vin, state_type):
         if not self.binaryPath or not os.path.isfile(self.binaryPath):
             return None
         if not self.master.settings.get("Vehicles", {}).get(vin):
@@ -1027,6 +954,54 @@ class TeslaBLE:
             return None
         finally:
             self._ensure_pipe_closed()
+
+    @staticmethod
+    def _extractScheduleID(output):
+        if not output:
+            return None
+        for line in str(output).splitlines():
+            value = line.strip()
+            if value.isdigit():
+                return int(value)
+        return None
+
+    def getChargeSchedules(self, vin):
+        """Read the vehicle's complete schedule state through BLE."""
+        with self._command_lock:
+            if not self.wakeVehicle(vin):
+                return None
+            return self._fetch_state_json_unlocked(vin, "charge-schedule")
+
+    def addChargeSchedule(self, vin, schedule):
+        day_names = ("Sun", "Mon", "Tues", "Wed", "Thurs", "Fri", "Sat")
+        days = ",".join(
+            day
+            for bit, day in enumerate(day_names)
+            if schedule["daysOfWeek"] & (1 << bit)
+        )
+        start = schedule["startTime"]
+        end = schedule["endTime"]
+        output = self.sendCommand(
+            vin,
+            "charging-schedule-add",
+            [
+                days,
+                f"{start // 60:02d}:{start % 60:02d}-{end // 60:02d}:{end % 60:02d}",
+                schedule["latitude"],
+                schedule["longitude"],
+                "once",
+                schedule["id"],
+                "true",
+            ],
+        )
+        # tesla-control versions that ignore the supplied ID print their own.
+        return self._extractScheduleID(output)
+
+    def removeChargeSchedule(self, vin, schedule_id):
+        return (
+            self.sendCommand(vin, "charging-schedule-remove", ["id", schedule_id])
+            is not None
+        )
 
     def get_charge_state(self, vin):
         """Fetch charge state via BLE. Returns normalized dict or None on failure."""

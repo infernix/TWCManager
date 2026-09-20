@@ -232,7 +232,7 @@ class Policy:
                 self.master.queue_background_task({"cmd": "checkGreenEnergy"})
 
         # If a charge limit is defined for this policy, apply it
-        limit = limit = self.policyValue(policy.get("charge_limit", -1))
+        limit = self.policyValue(policy.get("charge_limit", -1))
         # limitOverride lowers the charge limit below current SOC to force the car
         # to stop charging via the API. Only apply it when we are actually trying
         # to stop charging (maxAmps == 0); otherwise a stale override from a

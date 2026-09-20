@@ -81,3 +81,94 @@ The following API endpoints exist:
 | [setSetting](control_HTTP_API/setSetting.md)             | POST | Set settings directly via API |
 | [sendStopCommand](control_HTTP_API/sendStopCommand.md)   | POST | Sends the Stop command to all Slave TWCs     |
 | [setScheduledChargingSettings](control_HTTP_API/setScheduledChargingSettings.md)  | POST | Saves Scheduled Charging settings --> can be retrieved with getStatus |
+| getVehicleChargeSchedules | GET | Read vehicle charging schedules; requires `?vin=...` |
+| setVehicleChargeSchedule | POST | Reconcile a vehicle to exactly one enabled charging schedule |
+| clearVehicleChargeSchedule | POST | Remove all charging schedules from a vehicle |
+| setVehicleChargeScheduleMode | POST | Enable or disable TWCManager's charging-start guard |
+
+### Authoritative vehicle charging schedules
+
+These endpoints use `VehiclePriority` and an enrolled vehicle key. Under the default
+`prefer_ble` policy, TeslaBLE is tried first; Tesla Owner API is the fallback.
+`ble_only` and `api_only` also apply, including schedule reads because they wake the car.
+`setVehicleChargeSchedule`
+accepts `vin`, `date` (`YYYY-MM-DD`, within seven days), `startTime`, and `endTime`
+(`HH:MM` in the configured home timezone). It owns **all charging schedules** in the
+selected vehicle, including disabled, untracked, and other-location schedules.
+Preconditioning schedules are not changed.
+An end time at or before the start time belongs to the following day. In particular,
+`00:00` to `00:00` represents a whole local day, not an empty window.
+
+Set, clear, and schedule-read operations require the VIN to be physically connected
+to a managed home Wall Connector. Eligibility uses `currentVIN`, heartbeat presence,
+and a heartbeat younger than `interfaces.RS485.slaveTimeout` (default 26 seconds).
+`lastVIN`, a home geofence, or the vehicle's generic plugged-in status are not sufficient.
+Connection is rechecked before each schedule transport operation and before fallback.
+Disconnected requests return HTTP 503 without waking the car; a request rejected
+before reconciliation also leaves its stored schedule metadata unchanged.
+
+The Home Assistant planner triggers on the two chargers' `currentVehicleVIN` MQTT
+topics and verifies the current connections through the read-only `getSlaveTWCs`
+endpoint. Only connected cars receive schedule updates or clears. Waking is allowed
+while connected. VIN events bypass telemetry rate limiting so rapid unplug/replug
+cannot lose the connection trigger. If scheduling is disabled while a car is away,
+its in-car schedule is left alone and cleared when it reconnects.
+
+The planner uses the tax-inclusive Zonneplan quarter-hour forecast. Its adjustable
+`input_number.twc_charge_price_allowance` is in **cents/kWh**, initialized to `1`.
+It finds each complete local day's minimum and expands through adjacent quarters
+priced at or below **minimum + allowance**. This is an absolute allowance, not a
+percentage, so zero and negative tariffs work without a special pricing rule.
+Battery capacity, state of charge, and assumed charging power do not determine
+the window; each car's own charge limit stops charging when it is full.
+
+Today's earliest unexpired minimum-containing window takes precedence over
+tomorrow's, including when the minimum quarter itself has passed but its wider
+window is still open. Separated tied minima remain separate windows; expensive
+quarters are never bridged. Tomorrow's publication therefore does not replace
+an active window. Once today's eligible windows have ended, the planner uses
+tomorrow's window if available, otherwise it clears connected cars' schedules
+while keeping the start guard enabled. It never recalculates a higher minimum
+from only the expensive remaining quarters.
+
+Forecast publication, allowance changes, startup, enabling, and charger VIN events
+trigger planning, with quarter-hourly reconciliation for window rollover.
+Missing, invalid, duplicated, or noncontiguous prices in today's forecast prevent
+schedule changes rather than treating missing prices as free. Day completeness
+uses local-midnight timestamps, including 92- and 100-quarter daylight-saving days.
+
+An exact single enabled schedule is retained. Otherwise, existing charging schedules
+are removed and replaced with one enabled, one-time home charging window. Success
+requires vehicle readback confirming exactly that schedule. A read/write/confirmation
+failure retries the entire reconciliation through the next permitted backend, starting
+with a fresh vehicle read. If no backend confirms success, it returns HTTP 503; removal
+may already have occurred when a later command fails. Successful set/clear/read responses
+include `backend` (`TeslaBLE` or `TeslaAPI`).
+
+`clearVehicleChargeSchedule` accepts only `vin` and confirms that no charging schedules
+remain. `setVehicleChargeScheduleMode` accepts `vin` and a boolean `enabled`; it changes
+TWCManager's guard, not the vehicle schedule. When managed mode and `respectVehicleSchedule`
+are enabled, TWCManager does not issue charging-start commands outside the managed
+window, including when no valid window exists. Disabling the guard does not delete
+vehicle schedules; use the clear endpoint separately.
+
+#### Tesla Owner API fallback
+
+The fallback uses the **Owner/private API**, not Fleet API. It reuses the existing Owner
+access/refresh tokens and the selected vehicle's enrolled BLE key. Authentication uses
+TLS 1.3; vehicle discovery uses `/api/1/products`. Schedule operations require signed
+Vehicle Command Protocol messages, with the numeric vehicle ID in the Owner URL and
+the VIN in the signature. Ordinary unsigned schedule commands are not sufficient.
+
+Build the helper with Go 1.23 or newer from `tools/tesla-owner-command`:
+
+```sh
+go build -trimpath -o /home/gerben/gobin/tesla-owner-command .
+```
+
+Set `config.teslaOwnerControlPath` to that executable. Leave `teslaApiClientID` unset
+or set it to `ownerapi`; no Fleet registration, client secret, or billing setup is needed.
+The helper accepts credentials only through stdin, keeps the private key in memory,
+and refuses any HTTP destination other than `https://owner-api.teslamotors.com`.
+Each helper invocation has a 90-second deadline. Allow clients enough time for BLE
+failure plus Owner read/remove/add/readback; the Home Assistant requests use 600 seconds.

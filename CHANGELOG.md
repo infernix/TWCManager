@@ -5,6 +5,7 @@ This document logs the changes per release of TWCManager.
 ## v1.4.0 - Upcoming
 
 * Bugfixes
+    * Fix: Journal the freshly read owner charge limit durably before any temporary safety/policy override. Preserve it across repeats, uncertain writes and restarts; verify exact restoration and preserve observed owner changes. Never save the temporary target as the owner original.
     * Fix: Enforce the live shared current budget on final Gen2 offers and cached heartbeat transmission, reserving other connectors' outstanding offers and actual draw. Subminimum headroom stops rather than rounding up.
     * Fix: Preserve configured phase count when voltage telemetry is missing after reconnect; exclude empty/stale Gen2 connectors from power allocation and update every eligible connector without skipping entries.
     * Fix: Add missing module-level time import in HASS, EmonCMS, Growatt, IotaWatt, SmartMe and TCP modules, which crashed EMS polling and caused charge current oscillation (closes #644)

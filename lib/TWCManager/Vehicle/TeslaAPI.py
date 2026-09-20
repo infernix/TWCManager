@@ -5,6 +5,10 @@ import logging
 import re
 import requests
 import secrets
+import ssl
+import subprocess
+from requests.adapters import HTTPAdapter
+from urllib3.util.ssl_ import create_urllib3_context
 from threading import Thread
 import time
 from urllib.parse import urlencode, urlsplit, parse_qs
@@ -14,8 +18,19 @@ from TWCManager.Logging.LoggerFactory import LoggerFactory
 logger = LoggerFactory.get_logger("TeslaAPI", "Vehicle")
 
 
+class TLS13Adapter(HTTPAdapter):
+    """Enforce Tesla's TLS 1.3 requirement for authentication and API traffic."""
+
+    def init_poolmanager(self, *args, **kwargs):
+        context = create_urllib3_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        kwargs["ssl_context"] = context
+        return super().init_poolmanager(*args, **kwargs)
+
+
 class TeslaAPI:
     baseURL = ""
+    ownerURL = "https://owner-api.teslamotors.com/api/1/vehicles"
     regionURL = {
         "NA": "https://fleet-api.prd.na.vn.cloud.tesla.com/api/1/vehicles",
         "EU": "https://fleet-api.prd.eu.vn.cloud.tesla.com/api/1/vehicles",
@@ -48,8 +63,6 @@ class TeslaAPI:
     carApiRefreshToken = ""
     carApiTokenExpireTime = time.time()
     carApiLastStartOrStopChargeTime = 0
-    carApiLastChargeLimitApplyTime = 0
-    lastChargeLimitApplied = 0
     lastChargeCheck = 0
     chargeUpdateInterval = 1800
     carApiVehicles = []
@@ -84,6 +97,19 @@ class TeslaAPI:
 
     def __init__(self, master):
         self.master = master
+        self.carApiVehicles = []
+        self._ownerToken = False
+        self.session = requests.Session()
+        tls13_adapter = TLS13Adapter()
+        for host in (
+            "https://auth.tesla.com/",
+            "https://owner-api.teslamotors.com/",
+            "https://fleet-api.prd.na.vn.cloud.tesla.com/",
+            "https://fleet-api.prd.eu.vn.cloud.tesla.com/",
+            "https://fleet-api.prd.cn.vn.cloud.tesla.cn/",
+            "https://fleet-auth.prd.vn.cloud.tesla.com/",
+        ):
+            self.session.mount(host, tls13_adapter)
 
         try:
             self.config = master.config
@@ -140,68 +166,70 @@ class TeslaAPI:
         return False
 
     def apiRefresh(self):
-        # Refresh tokens expire in 45
-        # days when first issued, so we'll get a new token every 15 days.
-        if not self.refreshClientID:
-            logger.error(
-                "Cannot refresh Tesla token: no teslaApiClientID configured. "
-                "Register a Fleet API app and set teslaApiClientID in config.json."
-            )
+        # Owner tokens use Tesla's existing public ownerapi client. Fleet login
+        # keeps its explicitly configured client and authentication flow.
+        owner = self._ownerToken or (
+            not self.getCarApiBearerToken() and self.refreshClientID in ("", "ownerapi")
+        )
+        if owner and self.refreshClientID not in ("", "ownerapi"):
+            logger.error("Owner token conflicts with configured Fleet client.")
+            return False
+        if not owner and self.refreshClientID in ("", "ownerapi"):
+            logger.error("Cannot refresh non-Owner token without a Fleet client.")
             return False
         headers = {"accept": "application/json", "Content-Type": "application/json"}
         data = {
-            "client_id": self.refreshClientID,
+            "client_id": "ownerapi" if owner else self.refreshClientID,
             "grant_type": "refresh_token",
             "refresh_token": self.getCarApiRefreshToken(),
             "scope": "offline_access",
         }
-        myRefreshURL = self.fleetRefreshURL
+        myRefreshURL = self.authTokenURL
+        if not owner and not self.usePKCE():
+            myRefreshURL = self.fleetRefreshURL
+            data["client_secret"] = self.clientSecret
+            data["audience"] = self.regionAudience(self.region)
         req = None
         now = time.time()
         try:
-            req = requests.post(myRefreshURL, headers=headers, json=data)
-            logger.log(logging.INFO2, "Car API request" + str(req))
+            req = self.session.post(
+                myRefreshURL,
+                headers=headers,
+                json=data,
+                timeout=30,
+                allow_redirects=False,
+            )
             req.raise_for_status()
-            apiResponseDict = json.loads(req.text)
+            response = json.loads(req.text)
+            access = response["access_token"]
+            refresh = response["refresh_token"]
+            expires = int(response["expires_in"])
+            if (
+                not isinstance(access, str)
+                or not access
+                or not isinstance(refresh, str)
+                or not refresh
+            ):
+                raise ValueError("Invalid token response")
         except requests.exceptions.RequestException:
-            if req.status_code == 401:
-                logger.log(
-                    logging.INFO2,
-                    "TeslaAPI",
-                    "ERROR: Can't access Tesla car via API.  Please supply fresh tokens.",
-                )
+            if req is not None and req.status_code == 401:
+                logger.error("Tesla token refresh rejected; supply fresh tokens.")
                 self.setCarApiBearerToken("")
                 self.setCarApiRefreshToken("")
             self.updateCarApiLastErrorTime()
-            # Instead of just setting carApiLastErrorTime, erase tokens to
-            # prevent further authorization attempts until user enters password
-            # on web interface. I feel this is safer than trying to log in every
-            # ten minutes with a bad token because Tesla might decide to block
-            # remote access to your car after too many authorization errors.
             self.master.queue_background_task({"cmd": "saveSettings"})
             return False
-        except json.decoder.JSONDecodeError:
-            logger.log(
-                logging.INFO2, "JSON Decode Error parsing API Token Refresh Response"
-            )
-        except ValueError:
-            logger.log(logging.INFO2, "ValueError parsing API Token Refresh Response")
-        except Exception as e:
-            logger.warning(f"Unexpected error during token refresh: {e}")
+        except (ValueError, KeyError, TypeError):
+            logger.warning("Invalid Tesla token refresh response.")
+            return False
 
-        try:
-            logger.log(logging.INFO4, "Car API auth response" + str(apiResponseDict))
-            self.setCarApiBearerToken(apiResponseDict["access_token"])
-            self.setCarApiRefreshToken(apiResponseDict["refresh_token"])
-            self.setCarApiTokenExpireTime(now + apiResponseDict["expires_in"])
-            self.master.queue_background_task({"cmd": "saveSettings"})
-            return True
-
-        except Exception as e:
-            logger.warning(f"Error processing token refresh response: {e}")
-            pass
-
-        return False
+        # Set expiry before the refresh token, avoiding a recursive refresh when
+        # the previous access token has expired.
+        self.setCarApiBearerToken(access)
+        self.setCarApiTokenExpireTime(now + expires)
+        self.setCarApiRefreshToken(refresh)
+        self.master.queue_background_task({"cmd": "saveSettings"})
+        return True
 
     def refreshTokenIfNeeded(self):
         # Proactively refresh the bearer token if it's missing or close to
@@ -217,7 +245,7 @@ class TeslaAPI:
                 logger.log(logging.INFO8, "Attempting token refresh")
                 self.apiRefresh()
 
-    def car_api_available(self, charge=None, applyLimit=None, vin=None):
+    def car_api_available(self, charge=None, vin=None):
         now = time.time()
         needSleep = False
         apiResponseDict = {}
@@ -249,16 +277,30 @@ class TeslaAPI:
 
         # Authenticate to Tesla API
         self.refreshTokenIfNeeded()
+        if not self.baseURL:
+            return False
 
         if self.getCarApiBearerToken() != "":
             if self.getVehicleCount() < 1:
-                url = self.baseURL
+                url = (
+                    "https://owner-api.teslamotors.com/api/1/products"
+                    if self._ownerToken and self.baseURL == self.ownerURL
+                    else self.baseURL
+                )
                 headers = {
                     "accept": "application/json",
                     "Authorization": "Bearer " + self.getCarApiBearerToken(),
                 }
+                req = None
                 try:
-                    req = requests.get(url, headers=headers, verify=self.verifyCert)
+                    req = self.session.get(
+                        url,
+                        headers=headers,
+                        verify=self.verifyCert,
+                        timeout=30,
+                        allow_redirects=False,
+                    )
+                    req.raise_for_status()
                     logger.log(logging.INFO8, "Car API cmd vehicles " + str(req))
                     apiResponseDict = json.loads(req.text)
                 except requests.exceptions.RequestException:
@@ -275,10 +317,14 @@ class TeslaAPI:
                 try:
                     logger.debug("Car API vehicle list" + str(apiResponseDict) + "\n")
 
-                    for i in range(0, apiResponseDict["count"]):
-                        self.addVehicle(apiResponseDict["response"][i])
+                    products = apiResponseDict["response"]
+                    if not isinstance(products, list):
+                        raise TypeError("Invalid vehicle list")
+                    for product in products:
+                        if isinstance(product, dict) and product.get("vin"):
+                            self.addVehicle(product)
                     self.resetCarApiLastErrorTime()
-                except (KeyError, TypeError):
+                except (KeyError, TypeError, ValueError):
                     # This catches cases like trying to access
                     # apiResponseDict['response'] when 'response' doesn't exist in
                     # apiResponseDict.
@@ -291,9 +337,7 @@ class TeslaAPI:
                     self.updateCarApiLastErrorTime()
                     return False
 
-            if self.getVehicleCount() > 0 and (
-                charge is not None or applyLimit is True
-            ):
+            if self.getVehicleCount() > 0 and charge is not None:
                 # Wake only the vehicle targeted by a per-VIN command.
                 for vehicle in self.getCarApiVehicles():
                     if vin and vehicle.VIN != vin:
@@ -308,15 +352,6 @@ class TeslaAPI:
                             + vehicle.name
                             + ", because vehicle.stopAskingToStartCharging "
                             + " == True - it has already been requested.",
-                        )
-                        continue
-
-                    if applyLimit is True and vehicle.stopTryingToApplyLimit:
-                        logger.log(
-                            logging.DEBUG2,
-                            "Don't wake "
-                            + vehicle.name
-                            + " to set the charge limit - it has already been set",
                         )
                         continue
 
@@ -709,6 +744,18 @@ class TeslaAPI:
                 vehicle.stopAskingToStartCharging = True
                 continue
 
+            if charge:
+                priority = self.master.getModuleByName("VehiclePriority")
+                if (
+                    priority
+                    and priority.managedScheduleBlocksStart(vehicle.VIN) is True
+                ):
+                    logger.info(
+                        "%s is outside its managed charging window. Do not start charge.",
+                        vehicle.name,
+                    )
+                    continue
+
             if (
                 charge
                 and vehicle.scheduledChargingPending
@@ -735,9 +782,6 @@ class TeslaAPI:
             # wait 5 seconds in case of hardware differences between cars.
             time.sleep(5)
 
-            if charge:
-                self.applyChargeLimit(self.lastChargeLimitApplied, checkArrival=True)
-
             url = self.baseURL + "/"
             url = url + str(vehicle.VIN) + "/command/charge_" + startOrStop
             headers = {
@@ -748,7 +792,9 @@ class TeslaAPI:
             # Retry up to 3 times on certain errors.
             for _ in range(0, 3):
                 try:
-                    req = requests.post(url, headers=headers, verify=self.verifyCert)
+                    req = self.session.post(
+                        url, headers=headers, verify=self.verifyCert
+                    )
                     logger.log(
                         logging.INFO8,
                         "Car API cmd charge_" + startOrStop + " " + str(req),
@@ -902,179 +948,32 @@ class TeslaAPI:
 
         return result
 
+    def applyChargeLimit(self, limit, checkArrival=False, checkDeparture=False):
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            return "error"
+        if limit != -1 and not 50 <= limit <= 100:
+            return "error"
+        if not self.car_api_available():
+            return "error"
+        success = True
+        for vehicle in self.carApiVehicles:
+            if self.master.getTWCbyVIN(vehicle.VIN) is None:
+                continue
+            if not self.master.applyChargeLimitTransaction(
+                vehicle.VIN,
+                limit,
+                vehicle.read_charge_limit,
+                vehicle._write_charge_limit,
+            ):
+                success = False
+        return "success" if success else "error"
+
     def findReason(self, apiResponseDict):
         if "reason" in apiResponseDict["response"]:
             return apiResponseDict["response"]["reason"]
         elif "string" in apiResponseDict["response"]:
             return apiResponseDict["response"]["string"].split(": ")[-1]
         return ""
-
-    def applyChargeLimit(self, limit, checkArrival=False, checkDeparture=False):
-        if limit != -1 and (limit < 50 or limit > 100):
-            logger.log(logging.INFO8, "applyChargeLimit skipped")
-            return "error"
-
-        if not self.car_api_available():
-            logger.log(
-                logging.INFO8,
-                "applyChargeLimit return because car_api_available() == False",
-            )
-            return "error"
-
-        now = time.time()
-        if (
-            not checkArrival
-            and not checkDeparture
-            and now - self.carApiLastChargeLimitApplyTime < 60
-        ):
-            # Don't change limits more often than once a minute
-            logger.log(
-                logging.DEBUG2,
-                "applyChargeLimit return because under 60 sec since last carApiLastChargeLimitApplyTime",
-            )
-            return "error"
-
-        # We need to try to apply limits if:
-        #   - We think the car is at home and the limit has changed
-        #   - We think the car is at home and we've been asked to check for departures
-        #   - We think the car is at home and we notice it gone
-        #   - We think the car is away from home and we've been asked to check for arrivals
-        #
-        # We do NOT opportunistically check for arrivals, because that would be a
-        # continuous API poll.
-        needToWake = False
-        for vehicle in self.carApiVehicles:
-            wasAtHome, outside, lastApplied = self.master.getNormalChargeLimit(
-                vehicle.ID
-            )
-            # Don't wake cars to tell them about reduced limits;
-            # only wake if they might be able to charge further now
-            if wasAtHome and (limit > (lastApplied if lastApplied != -1 else outside)):
-                needToWake = True
-                vehicle.stopAskingToStartCharging = False
-            if (
-                wasAtHome
-                and (
-                    limit != lastApplied
-                    or checkDeparture
-                    or (vehicle.update_location() and not vehicle.atHome)
-                )
-            ) or (not wasAtHome and checkArrival):
-                vehicle.stopTryingToApplyLimit = False
-                vehicle.stopAskingToStartCharging = False
-
-        if needToWake and self.car_api_available(applyLimit=True) is False:
-            logger.log(
-                logging.INFO8,
-                "applyChargeLimit return because car_api_available() == False",
-            )
-            return "error"
-
-        if self.lastChargeLimitApplied != limit:
-            if limit != -1:
-                logger.log(
-                    logging.INFO2,
-                    "Attempting to apply limit of "
-                    + str(limit)
-                    + "% to all vehicles at home",
-                )
-            else:
-                logger.log(
-                    logging.INFO2,
-                    "Attempting to restore charge limits for all vehicles at home",
-                )
-            self.lastChargeLimitApplied = limit
-
-        self.carApiLastChargeLimitApplyTime = now
-
-        needSleep = False
-        for vehicle in self.carApiVehicles:
-            if vehicle.stopTryingToApplyLimit or not vehicle.ready():
-                continue
-
-            wasAtHome, outside, lastApplied = self.master.getNormalChargeLimit(
-                vehicle.ID
-            )
-            forgetVehicle = False
-            if not vehicle.update_charge() or not vehicle.update_location():
-                # We failed to read the "normal" limit or locate the car; don't
-                # risk changing the charge limit yet.
-                continue
-
-            if not wasAtHome and not vehicle.atHome:
-                # If the vehicle was away and is still away, nothing to do.
-                continue
-
-            if not wasAtHome and vehicle.atHome:
-                logger.log(logging.INFO2, vehicle.name + " has arrived")
-                vehicle.stopAskingToStartCharging = False
-                outside = vehicle.chargeLimit
-            elif wasAtHome and not vehicle.atHome:
-                logger.log(logging.INFO2, vehicle.name + " has departed")
-                # Don't ask a departed vehicle to start charging; it's not here
-                vehicle.stopAskingToStartCharging = True
-                forgetVehicle = True
-
-            if limit == -1 or not vehicle.atHome:
-                # We're removing any applied limit, provided it hasn't been manually changed
-                #
-                # If lastApplied == -1, the manual-change path is always selected.
-                if (
-                    wasAtHome
-                    and vehicle.chargeLimit == lastApplied
-                    and vehicle.chargeLimit != outside
-                ):
-                    if vehicle.apply_charge_limit(outside):
-                        logger.log(
-                            logging.INFO2,
-                            "Restoring "
-                            + vehicle.name
-                            + " to charge limit "
-                            + str(outside)
-                            + "%",
-                        )
-                        vehicle.stopTryingToApplyLimit = True
-                else:
-                    # If the charge limit has been manually changed, user action overrides the
-                    # saved charge limit.  Leave it alone.
-                    vehicle.stopTryingToApplyLimit = True
-                    outside = vehicle.chargeLimit
-
-                if vehicle.stopTryingToApplyLimit:
-                    if forgetVehicle:
-                        self.master.removeNormalChargeLimit(vehicle.ID)
-                    else:
-                        self.master.saveNormalChargeLimit(vehicle.ID, outside, -1)
-            else:
-                if vehicle.chargeLimit != limit:
-                    if vehicle.apply_charge_limit(limit):
-                        logger.log(
-                            logging.INFO2,
-                            "Set "
-                            + vehicle.name
-                            + " to charge limit of "
-                            + str(limit)
-                            + "%",
-                        )
-                        vehicle.stopTryingToApplyLimit = True
-                else:
-                    vehicle.stopTryingToApplyLimit = True
-
-                if vehicle.stopTryingToApplyLimit:
-                    self.master.saveNormalChargeLimit(vehicle.ID, outside, limit)
-
-            if vehicle.atHome and vehicle.stopTryingToApplyLimit:
-                needSleep = True
-
-        if needSleep:
-            # If you start charging too quickly after setting the charge limit,
-            # the vehicle sometimes refuses the start command because it's
-            # "fully charged" under the old limit, but then continues to say
-            # charging was stopped once the new limit is in place.
-            time.sleep(5)
-
-        if checkArrival:
-            self.updateChargeAtHome()
 
     def getCarApiBearerToken(self):
         return self.carApiBearerToken
@@ -1244,7 +1143,7 @@ class TeslaAPI:
 
         req = None
         try:
-            req = requests.post(tokenURL, headers=headers, data=data)
+            req = self.session.post(tokenURL, headers=headers, data=data)
             params = json.loads(req.text)
         except requests.exceptions.RequestException:
             logger.error("Request Exception during Tesla token exchange.")
@@ -1286,45 +1185,48 @@ class TeslaAPI:
         return self.fleetTokenExchange(code, state)
 
     def setCarApiBearerToken(self, token=None):
-        if token:
-            if self.master.tokenSyncEnabled():
-                # We won't accept tokens if Token Sync is already in place
-                return False
-            else:
-                self.carApiBearerToken = token
-                try:
-                    decoded = jwt.decode(
-                        token,
-                        options={
-                            "verify_signature": False,
-                            "verify_aud": False,
-                            "verify_exp": False,
-                        },
-                    )
-                    if not self.baseURL:
-                        if decoded.get("ou_code", "") in self.regionURL:
-                            self.baseURL = self.regionURL[decoded["ou_code"]]
-                        else:
-                            logger.error(
-                                "Unable to determine Fleet API region from token. "
-                                "Set teslaProxy in config.json or provide a valid "
-                                "Fleet API token."
-                            )
-
-                    if "exp" in decoded:
-                        self.setCarApiTokenExpireTime(int(decoded["exp"]))
-                    else:
-                        self.setCarApiTokenExpireTime(time.time() + 8 * 60 * 60)
-
-                except jwt.exceptions.DecodeError:
-                    logger.error(
-                        "Unable to decode Tesla API token; cannot determine Fleet "
-                        "API region."
-                    )
-                    self.setCarApiTokenExpireTime(time.time() + 8 * 60 * 60)
-                return True
-        else:
+        if self.master.tokenSyncEnabled():
             return False
+        self.carApiBearerToken = token or ""
+        self._ownerToken = False
+        proxy = self.config["config"].get("teslaProxy", "")
+        self.baseURL = proxy.rstrip("/") + "/api/1/vehicles" if proxy else ""
+        if not token:
+            return False
+        try:
+            decoded = jwt.decode(
+                token,
+                options={
+                    "verify_signature": False,
+                    "verify_aud": False,
+                    "verify_exp": False,
+                },
+            )
+            audiences = decoded.get("aud", [])
+            if isinstance(audiences, str):
+                audiences = [audiences]
+            self._ownerToken = isinstance(audiences, list) and any(
+                isinstance(audience, str)
+                and audience.rstrip("/") == "https://owner-api.teslamotors.com"
+                for audience in audiences
+            )
+            if self._ownerToken:
+                if proxy and self.baseURL != self.ownerURL:
+                    self.baseURL = ""
+                    logger.error("Owner token cannot be sent to a non-Owner proxy.")
+                else:
+                    self.baseURL = self.ownerURL
+            elif not proxy:
+                self.baseURL = self.regionURL.get(decoded.get("ou_code", ""), "")
+                if not self.baseURL:
+                    logger.error("Unable to determine Tesla API region from token.")
+            self.setCarApiTokenExpireTime(
+                int(decoded.get("exp", time.time() + 8 * 60 * 60))
+            )
+        except (jwt.exceptions.DecodeError, ValueError, TypeError):
+            logger.error("Unable to decode Tesla API token.")
+            self.setCarApiTokenExpireTime(time.time() + 8 * 60 * 60)
+        return True
 
     def setCarApiRefreshToken(self, token):
         self.carApiRefreshToken = token
@@ -1342,6 +1244,104 @@ class TeslaAPI:
     def setCarApiTokenExpireTime(self, value):
         self.carApiTokenExpireTime = value
         return True
+
+    def _ownerScheduleCommand(self, vin, operation, **parameters):
+        if not isinstance(vin, str) or not vin:
+            logger.error("Owner schedule control requires a VIN.")
+            return None
+        path = self.config["config"].get("teslaOwnerControlPath")
+        if not isinstance(path, str) or not path:
+            logger.error("Owner schedule control requires teslaOwnerControlPath.")
+            return None
+        if self.refreshClientID not in ("", "ownerapi") or (
+            self.getCarApiBearerToken() and not self._ownerToken
+        ):
+            logger.error("Owner schedule control requires an Owner API token.")
+            return None
+        private_key = (
+            self.master.settings.get("Vehicles", {}).get(vin, {}).get("privKey")
+        )
+        if not isinstance(private_key, str) or not private_key:
+            logger.error("No vehicle private key available for Owner schedule control.")
+            return None
+        if not self.car_api_available():
+            return None
+        if not self._ownerToken or self.baseURL != self.ownerURL:
+            logger.error("Owner schedule control refuses non-Owner transport.")
+            return None
+        vehicle = next(
+            (car for car in self.getCarApiVehicles() if car.VIN == vin), None
+        )
+        if vehicle is None:
+            logger.error("No matching vehicle for Owner schedule control.")
+            return None
+        vehicle_id = str(vehicle.ID)
+        if not vehicle_id.isascii() or not vehicle_id.isdigit() or int(vehicle_id) <= 0:
+            logger.error("Owner schedule control requires a numeric vehicle ID.")
+            return None
+        request = {
+            "vin": vin,
+            "vehicleID": vehicle_id,
+            "accessToken": self.getCarApiBearerToken(),
+            "privateKey": private_key,
+            "operation": operation,
+            **parameters,
+        }
+        try:
+            result = subprocess.run(
+                [path],
+                input=json.dumps(request, allow_nan=False),
+                capture_output=True,
+                text=True,
+                timeout=100,
+            )
+            # Neither helper output nor exceptions are logged: either could
+            # contain credentials echoed by a failing executable.
+            if result.returncode != 0:
+                logger.error(
+                    "Owner schedule helper failed for operation %s.", operation
+                )
+                return None
+            response = json.loads(result.stdout)
+            if not isinstance(response, dict) or "error" in response:
+                logger.error("Owner schedule helper returned an error response.")
+                return None
+            return response
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            logger.error("Owner schedule helper failed or returned invalid JSON.")
+            return None
+
+    def getChargeSchedules(self, vin):
+        response = self._ownerScheduleCommand(vin, "get")
+        if response is not None and isinstance(
+            response.get("chargeScheduleState"), dict
+        ):
+            return response
+        return None
+
+    def addChargeSchedule(self, vin, schedule):
+        if not isinstance(schedule, dict):
+            return None
+        response = self._ownerScheduleCommand(vin, "add", schedule=schedule)
+        if response is not None and response.get("result") is True:
+            schedule_id = response.get("id")
+            if type(schedule_id) is int and schedule_id > 0:
+                return schedule_id
+        return None
+
+    def removeChargeSchedule(self, vin, schedule_id):
+        # Protobuf JSON encodes uint64 IDs as strings; also accept the integer
+        # returned by addChargeSchedule, without silently truncating floats.
+        if (
+            isinstance(schedule_id, str)
+            and schedule_id.isascii()
+            and schedule_id.isdigit()
+        ):
+            schedule_id = int(schedule_id)
+        if type(schedule_id) is not int or not 0 < schedule_id < 2**64:
+            return False
+        response = self._ownerScheduleCommand(vin, "remove", scheduleID=schedule_id)
+        return response is not None and response.get("result") is True
 
     def setChargeRate(self, charge_rate, vehicle=None, set_again=False):
         # As a fallback to allow initial implementation of the charge rate functionality for single car installs,
@@ -1371,7 +1371,9 @@ class TeslaAPI:
         body = {"charging_amps": charge_rate}
 
         try:
-            req = requests.post(url, headers=headers, json=body, verify=self.verifyCert)
+            req = self.session.post(
+                url, headers=headers, json=body, verify=self.verifyCert
+            )
             logger.log(
                 logging.INFO8,
                 f"Car API cmd set_charging_amps {charge_rate}A {str(req)}",
@@ -1480,17 +1482,18 @@ class TeslaAPI:
             "accept": "application/json",
             "Authorization": "Bearer " + self.getCarApiBearerToken(),
         }
+        req = None
         try:
-            req = requests.post(url, headers=headers, verify=self.verifyCert)
+            req = self.session.post(url, headers=headers, verify=self.verifyCert)
             logger.log(logging.INFO8, "Car API cmd wake_up" + str(req))
             req.raise_for_status()
             apiResponseDict = json.loads(req.text)
         except requests.exceptions.RequestException:
-            if req.status_code == 401 and "expired" in req.text:
+            if req is not None and req.status_code == 401 and "expired" in req.text:
                 # If the token is expired, refresh it and try again
                 if self.apiRefresh():
                     return self.wakeVehicle(vehicle)
-            elif req.status_code == 429:
+            elif req is not None and req.status_code == 429:
                 # We're explicitly being told to back off
                 self.errorCount = max(30, self.errorCount)
                 self.updateCarApiLastErrorTime(vehicle)
@@ -1531,7 +1534,6 @@ class CarApiVehicle:
     firstChargeNeededTime = 0
     lastAPIAccessTime = 0
     delayNextWakeAttempt = 0
-    lastLimitAttemptTime = 0
 
     errorCount = 0
     lastErrorTime = 0
@@ -1539,7 +1541,6 @@ class CarApiVehicle:
     lastVehicleAwakeTime = 0
     lastVehicleAwakeState = False
     stopAskingToStartCharging = False
-    stopTryingToApplyLimit = False
     statusDeferral = 0
 
     batteryLevel = 10000
@@ -1568,9 +1569,9 @@ class CarApiVehicle:
         self.carapi = carapi
         self.__config = config
         self.verifyCert = config["config"].get("teslaProxyCert", True)
-        self.ID = json["id"]
+        self.ID = int(json.get("id_s") or json["id"])
         self.VIN = json["vin"]
-        self.name = json["display_name"] or self.VIN or str(self.ID) or "unknown"
+        self.name = json.get("display_name") or self.VIN or str(self.ID) or "unknown"
 
         # Launch sync monitoring thread
         thread = Thread(target=self.checkSyncNotStale)
@@ -1673,8 +1674,11 @@ class CarApiVehicle:
 
         # Retry up to 3 times on certain errors.
         for _ in range(0, 3):
+            req = None
             try:
-                req = requests.get(url, headers=headers, verify=self.verifyCert)
+                req = self.carapi.session.get(
+                    url, headers=headers, verify=self.verifyCert
+                )
                 req.raise_for_status()
                 logger.log(logging.INFO8, "Car API cmd " + url + " " + str(req))
                 apiResponseDict = json.loads(req.text)
@@ -1683,11 +1687,14 @@ class CarApiVehicle:
                 # This one is somewhat common:
                 #   {'response': None, 'error': 'vehicle unavailable: {:error=>"vehicle unavailable:"}', 'error_description': ''}
             except requests.exceptions.RequestException:
-                if req.status_code == 401 and "expired" in req.text:
+                if req is not None and req.status_code == 401 and "expired" in req.text:
                     # If the token is expired, refresh it and try again
-                    if self.apiRefresh():
+                    if self.carapi.apiRefresh():
+                        headers["Authorization"] = (
+                            "Bearer " + self.carapi.getCarApiBearerToken()
+                        )
                         continue
-                elif req.status_code == 429:
+                elif req is not None and req.status_code == 429:
                     # We're explicitly being told to back off
                     self.errorCount = max(30, self.errorCount)
                     self.carapi.updateCarApiLastErrorTime(self)
@@ -1747,6 +1754,63 @@ class CarApiVehicle:
         else:
             self.carapi.updateCarApiLastErrorTime(self)
             return (False, None)
+
+    def read_charge_limit(self):
+        # Never capture telemetry or statusDeferral caches as the owner's limit.
+        url = (
+            self.carapi.getCarApiBaseURL()
+            + "/"
+            + str(self.VIN)
+            + "/vehicle_data?endpoints=charge_state"
+        )
+        result, response = self.get_car_api(url)
+        if not result or not isinstance(response, dict):
+            return None
+        charge = response.get("charge_state")
+        return charge.get("charge_limit_soc") if isinstance(charge, dict) else None
+
+    def _write_charge_limit(self, limit):
+        if self.carapi.master.getTWCbyVIN(self.VIN) is None:
+            return False
+        if self.carapi.getCarApiRetryRemaining(self) or not self.ready():
+            return False
+        url = self.carapi.getCarApiBaseURL() + "/" + str(self.VIN)
+        headers = {
+            "accept": "application/json",
+            "Authorization": "Bearer " + self.carapi.getCarApiBearerToken(),
+        }
+        try:
+            response = self.carapi.session.post(
+                url + "/command/set_charge_limit",
+                headers=headers,
+                json={"percent": limit},
+                verify=self.verifyCert,
+                timeout=30,
+            )
+            response.raise_for_status()
+            payload = response.json().get("response")
+            if isinstance(payload, dict) and (
+                payload.get("result") is True or payload.get("reason") == "already_set"
+            ):
+                self.lastAPIAccessTime = time.time()
+                self.carapi.resetCarApiLastErrorTime(self)
+                return True
+        except (
+            requests.exceptions.RequestException,
+            ValueError,
+            TypeError,
+            AttributeError,
+        ):
+            pass
+        self.carapi.updateCarApiLastErrorTime(self)
+        return False
+
+    def apply_charge_limit(self, limit):
+        if self.carapi.master.getTWCbyVIN(self.VIN) is None:
+            return False
+        return self.carapi.master.applyChargeLimitTransaction(
+            self.VIN, limit, self.read_charge_limit, self._write_charge_limit
+        )
 
     def update_location(self, minInterval=0):
         if self.syncSource == "TeslaAPI":
@@ -1957,66 +2021,3 @@ class CarApiVehicle:
         if value != self._actualCurrent:
             self._actualCurrent = value
             self.lastCurrentChangeTime = time.time()
-
-    def apply_charge_limit(self, limit):
-        if self.stopTryingToApplyLimit:
-            return True
-
-        now = time.time()
-
-        if (
-            now - self.lastLimitAttemptTime <= 300
-            or self.carapi.getCarApiRetryRemaining(self)
-        ):
-            return False
-
-        if self.ready() is False:
-            return False
-
-        self.lastLimitAttemptTime = now
-
-        url = self.carapi.getCarApiBaseURL() + "/"
-        url = url + str(self.VIN) + "/command/set_charge_limit"
-
-        headers = {
-            "accept": "application/json",
-            "Authorization": "Bearer " + self.carapi.getCarApiBearerToken(),
-        }
-        body = {"percent": limit}
-
-        for _ in range(0, 3):
-            try:
-                req = requests.post(
-                    url, headers=headers, json=body, verify=self.verifyCert
-                )
-                logger.log(logging.INFO8, "Car API cmd set_charge_limit " + str(req))
-
-                apiResponseDict = json.loads(req.text)
-            except requests.exceptions.RequestException:
-                pass
-            except json.decoder.JSONDecodeError:
-                pass
-
-            result = False
-            reason = ""
-            try:
-                result = apiResponseDict["response"]["result"]
-                reason = self.carapi.findReason(apiResponseDict)
-            except (KeyError, TypeError):
-                # This catches unexpected cases like trying to access
-                # apiResponseDict['response'] when 'response' doesn't exist
-                # in apiResponseDict.
-                result = False
-
-            if result is True or reason == "already_set":
-                self.stopTryingToApplyLimit = True
-                self.lastAPIAccessTime = now
-                self.carapi.resetCarApiLastErrorTime(self)
-                return True
-            elif reason == "could_not_wake_buses":
-                time.sleep(5)
-                continue
-            else:
-                self.carapi.updateCarApiLastErrorTime(self)
-
-        return False

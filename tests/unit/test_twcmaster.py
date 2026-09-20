@@ -6,13 +6,13 @@ Tests master control logic, amperage distribution, and slave management.
 
 import pytest
 import time
-from unittest.mock import Mock, MagicMock, patch
+from unittest.mock import Mock, MagicMock, call, patch
 from datetime import datetime, timedelta
 
 
 class TestTWCMasterInitialization:
     """Test TWCMaster initialization."""
-    
+
     @pytest.fixture
     def mock_config(self):
         """Create a mock configuration."""
@@ -25,48 +25,48 @@ class TestTWCMasterInitialization:
                 "maxAmpsAllowedFromGrid": None,
             }
         }
-    
+
     def test_master_initialization(self, mock_config):
         """Test TWCMaster initializes correctly."""
         from TWCManager.TWCMaster import TWCMaster
-        
+
         master = TWCMaster("AB", mock_config)
-        
+
         assert master.TWCID == "AB"
         assert master.config == mock_config
         assert master.version == "1.3.4"
-    
+
     def test_master_default_settings(self, mock_config):
         """Test master has default settings."""
         from TWCManager.TWCMaster import TWCMaster
-        
+
         master = TWCMaster("AB", mock_config)
-        
+
         assert master.settings["chargeNowAmps"] == 0
         assert master.settings["chargeStopMode"] == "1"
         assert master.settings["kWhDelivered"] == 119
-    
+
     def test_master_protocol_version(self, mock_config):
         """Test master protocol version defaults to 2."""
         from TWCManager.TWCMaster import TWCMaster
-        
+
         master = TWCMaster("AB", mock_config)
-        
+
         assert master.protocolVersion == 2
-    
+
     def test_master_sign_values(self, mock_config):
         """Test master and slave sign values."""
         from TWCManager.TWCMaster import TWCMaster
-        
+
         master = TWCMaster("AB", mock_config)
-        
+
         assert master.masterSign == bytearray(b"\x77")
         assert master.slaveSign == bytearray(b"\x77")
 
 
 class TestTWCMasterAmperage:
     """Test amperage distribution logic."""
-    
+
     @pytest.fixture
     def mock_config(self):
         """Create a mock configuration."""
@@ -79,54 +79,55 @@ class TestTWCMasterAmperage:
                 "maxAmpsAllowedFromGrid": None,
             }
         }
-    
+
     @pytest.fixture
     def master(self, mock_config):
         """Create a TWCMaster instance."""
         from TWCManager.TWCMaster import TWCMaster
+
         master = TWCMaster("AB", mock_config)
         master.registerModule = Mock()
         master.getModuleByName = Mock(return_value=Mock())
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     def test_set_max_amps_to_divide(self, master):
         """Test setting max amps to divide among slaves."""
         master.setMaxAmpsToDivideAmongSlaves(32)
-        
+
         assert master.maxAmpsToDivideAmongSlaves == 32
-    
+
     def test_set_limit_amps_to_divide(self, master):
         """Test setting limit amps to divide among slaves."""
         master.setLimitAmpsToDivideAmongSlaves(16)
-        
+
         assert master.limitAmpsToDivideAmongSlaves == 16
-    
+
     def test_set_allowed_flex(self, master):
         """Test setting allowed flex amperage."""
         master.setAllowedFlex(8)
-        
+
         assert master.allowed_flex == 8
-    
+
     def test_add_kwh_delivered(self, master):
         """Test adding kWh delivered."""
         initial = master.settings["kWhDelivered"]
         master.addkWhDelivered(5.5)
-        
+
         assert master.settings["kWhDelivered"] == initial + 5.5
-    
+
     def test_add_kwh_delivered_multiple_times(self, master):
         """Test adding kWh multiple times accumulates."""
         initial = master.settings["kWhDelivered"]
         master.addkWhDelivered(2.0)
         master.addkWhDelivered(3.0)
-        
+
         assert master.settings["kWhDelivered"] == initial + 5.0
 
 
 class TestTWCMasterSlaveManagement:
     """Test slave TWC management."""
-    
+
     @pytest.fixture
     def mock_config(self):
         """Create a mock configuration."""
@@ -139,58 +140,59 @@ class TestTWCMasterSlaveManagement:
                 "maxAmpsAllowedFromGrid": None,
             }
         }
-    
+
     @pytest.fixture
     def master(self, mock_config):
         """Create a TWCMaster instance."""
         from TWCManager.TWCMaster import TWCMaster
+
         master = TWCMaster("AB", mock_config)
         master.registerModule = Mock()
         master.getModuleByName = Mock(return_value=Mock())
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     def test_add_slave_twc(self, master):
         """Test adding a slave TWC."""
         slave = Mock()
         slave.TWCID = "CD"
-        
+
         master.addSlaveTWC(slave)
-        
+
         assert slave in master.slaveTWCRoundRobin
-    
+
     def test_get_slave_twcs(self, master):
         """Test getting slave TWCs."""
         slave1 = Mock()
         slave1.TWCID = "CD"
         slave2 = Mock()
         slave2.TWCID = "EF"
-        
+
         master.addSlaveTWC(slave1)
         master.addSlaveTWC(slave2)
-        
+
         slaves = master.getSlaveTWCs()
-        
+
         assert len(slaves) == 2
         assert slave1 in slaves
         assert slave2 in slaves
-    
+
     def test_get_slave_sign(self, master):
         """Test getting slave sign."""
         sign = master.getSlaveSign()
-        
+
         assert sign == bytearray(b"\x77")
-    
+
     def test_get_master_sign(self, master):
         """Test getting master sign."""
         sign = master.getMasterSign()
-        
+
         assert sign == bytearray(b"\x77")
 
 
 class TestTWCMasterSettings:
     """Test settings management."""
-    
+
     @pytest.fixture
     def mock_config(self):
         """Create a mock configuration."""
@@ -203,52 +205,53 @@ class TestTWCMasterSettings:
                 "maxAmpsAllowedFromGrid": None,
             }
         }
-    
+
     @pytest.fixture
     def master(self, mock_config):
         """Create a TWCMaster instance."""
         from TWCManager.TWCMaster import TWCMaster
+
         master = TWCMaster("AB", mock_config)
         master.registerModule = Mock()
         master.getModuleByName = Mock(return_value=Mock())
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     def test_get_setting(self, master):
         """Test getting a setting."""
         value = master.getSetting("chargeNowAmps")
-        
+
         assert value == 0
-    
+
     def test_get_setting_default(self, master):
         """Test getting a non-existent setting returns default."""
         value = master.getSetting("nonexistent", 42)
-        
+
         assert value == 42
-    
+
     def test_set_setting(self, master):
         """Test setting a value."""
         master.setSetting("chargeNowAmps", 32)
-        
+
         assert master.settings["chargeNowAmps"] == 32
-    
+
     def test_charge_now_amps(self, master):
         """Test chargeNowAmps setting."""
         master.setChargeNowAmps(16)
-        
+
         assert master.settings["chargeNowAmps"] == 16
-    
+
     def test_reset_charge_now_amps(self, master):
         """Test resetting chargeNowAmps."""
         master.setChargeNowAmps(16)
         master.resetChargeNowAmps()
-        
+
         assert master.settings["chargeNowAmps"] == 0
 
 
 class TestTWCMasterConfiguration:
     """Test configuration handling."""
-    
+
     @pytest.fixture
     def mock_config(self):
         """Create a mock configuration."""
@@ -261,39 +264,43 @@ class TestTWCMasterConfiguration:
                 "maxAmpsAllowedFromGrid": None,
             }
         }
-    
+
     @pytest.fixture
     def master(self, mock_config):
         """Create a TWCMaster instance."""
         from TWCManager.TWCMaster import TWCMaster
+
         master = TWCMaster("AB", mock_config)
         master.registerModule = Mock()
         master.getModuleByName = Mock(return_value=Mock())
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     def test_subtract_charger_load_config(self, mock_config):
         """Test subtractChargerLoad configuration."""
         mock_config["config"]["subtractChargerLoad"] = True
         from TWCManager.TWCMaster import TWCMaster
+
         master = TWCMaster("AB", mock_config)
-        
+
         assert master.subtractChargerLoad is True
-    
+
     def test_treat_generation_as_grid_delivery_config(self, mock_config):
         """Test treatGenerationAsGridDelivery configuration."""
         mock_config["config"]["treatGenerationAsGridDelivery"] = True
         from TWCManager.TWCMaster import TWCMaster
+
         master = TWCMaster("AB", mock_config)
-        
+
         assert master.treatGenerationAsGridDelivery is True
-    
+
     def test_debug_output_to_file_config(self, mock_config):
         """Test debugOutputToFile configuration."""
         mock_config["config"]["debugOutputToFile"] = True
         from TWCManager.TWCMaster import TWCMaster
+
         master = TWCMaster("AB", mock_config)
-        
+
         assert master.debugOutputToFile is True
 
 
@@ -317,47 +324,40 @@ class TestTWCMasterModuleManagement:
     def master(self, mock_config):
         """Create a TWCMaster instance."""
         from TWCManager.TWCMaster import TWCMaster
+
         master = TWCMaster("AB", mock_config)
         # Do NOT mock getModuleByName here — these tests verify the real implementation
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     def test_register_module(self, master):
         """Test registering a module."""
-        module_info = {
-            "name": "TestModule",
-            "ref": Mock(),
-            "type": "Test"
-        }
-        
+        module_info = {"name": "TestModule", "ref": Mock(), "type": "Test"}
+
         master.registerModule(module_info)
-        
+
         assert "TestModule" in master.modules
-    
+
     def test_get_module_by_name(self, master):
         """Test getting module by name."""
         module_ref = Mock()
-        module_info = {
-            "name": "TestModule",
-            "ref": module_ref,
-            "type": "Test"
-        }
+        module_info = {"name": "TestModule", "ref": module_ref, "type": "Test"}
         master.registerModule(module_info)
-        
+
         result = master.getModuleByName("TestModule")
-        
+
         assert result == module_ref
-    
+
     def test_get_module_by_name_not_found(self, master):
         """Test getting non-existent module returns None."""
         result = master.getModuleByName("NonExistent")
-        
+
         assert result is None
 
 
 class TestTWCMasterHistory:
     """Test history snapshot management."""
-    
+
     @pytest.fixture
     def mock_config(self):
         """Create a mock configuration."""
@@ -370,17 +370,18 @@ class TestTWCMasterHistory:
                 "maxAmpsAllowedFromGrid": None,
             }
         }
-    
+
     @pytest.fixture
     def master(self, mock_config):
         """Create a TWCMaster instance."""
         from TWCManager.TWCMaster import TWCMaster
+
         master = TWCMaster("AB", mock_config)
         master.registerModule = Mock()
         master.getModuleByName = Mock(return_value=Mock())
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     def test_advance_history_snap(self, master):
         """Test advancing history snapshot."""
         # Simulate "snap time has arrived" by placing it in the past before re-advancing
@@ -390,11 +391,11 @@ class TestTWCMasterHistory:
 
         # Should have advanced to a future 5-minute boundary
         assert master.nextHistorySnap > initial_snap
-    
+
     def test_history_snap_is_future(self, master):
         """Test history snap is in the future."""
         master.advanceHistorySnap()
-        
+
         assert master.nextHistorySnap > datetime.now().astimezone()
 
 
@@ -414,17 +415,18 @@ class TestSettingsInitialization:
                 "settingsPath": "/tmp/test_settings",
             }
         }
-    
+
     @pytest.fixture
     def master(self, mock_config):
         """Create a TWCMaster instance for testing."""
         from TWCManager.TWCMaster import TWCMaster
+
         master = TWCMaster("AB", mock_config)
         master.registerModule = Mock()
         master.getModuleByName = Mock(return_value=Mock())
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     def test_settings_has_default_values(self, master):
         """Test that settings contain all default values."""
         required_defaults = [
@@ -443,10 +445,10 @@ class TestSettingsInitialization:
             "scheduledAmpsStartHour",
             "sendServerTime",
         ]
-        
+
         for key in required_defaults:
             assert key in master.settings, f"Settings should contain {key}"
-    
+
     def test_settings_default_values_correct(self, master):
         """Test that default settings have correct values."""
         assert master.settings["chargeNowAmps"] == 0
@@ -463,44 +465,41 @@ class TestSettingsInitialization:
         assert master.settings["scheduledAmpsMax"] == 0
         assert master.settings["scheduledAmpsStartHour"] == -1
         assert master.settings["sendServerTime"] == 0
-    
+
     def test_load_settings_with_missing_file(self, master, tmp_path):
         """Test loadSettings when settings file doesn't exist."""
         # Update config to use temp directory
         master.config["config"]["settingsPath"] = str(tmp_path)
-        
+
         # Call loadSettings
         master.loadSettings()
-        
+
         # Should have default settings
         assert master.settings["chargeNowAmps"] == 0
         assert master.settings["chargeNowTimeEnd"] == 0
         assert "chargeStopMode" in master.settings
-    
+
     def test_load_settings_merges_with_defaults(self, master, tmp_path):
         """Test that loaded settings are merged with defaults."""
         import json
         import os
-        
+
         # Create a settings file with partial data
         settings_dir = tmp_path / "settings"
         settings_dir.mkdir()
         settings_file = settings_dir / "settings.json"
-        
-        partial_settings = {
-            "chargeNowAmps": 32,
-            "customField": "custom_value"
-        }
-        
+
+        partial_settings = {"chargeNowAmps": 32, "customField": "custom_value"}
+
         with open(settings_file, "w") as f:
             json.dump(partial_settings, f)
-        
+
         # Update config
         master.config["config"]["settingsPath"] = str(settings_dir)
-        
+
         # Load settings
         master.loadSettings()
-        
+
         # Should have loaded value
         assert master.settings["chargeNowAmps"] == 32
         # Should have custom field
@@ -508,60 +507,62 @@ class TestSettingsInitialization:
         # Should have defaults for missing keys
         assert master.settings["chargeNowTimeEnd"] == 0
         assert master.settings["chargeStopMode"] == "1"
-    
+
     def test_get_status_with_charge_now_active(self, master):
         """Test getStatus when chargeNow is active."""
         master.settings["chargeNowAmps"] = 32
         master.settings["chargeNowTimeEnd"] = int(time.time()) + 3600
-        
+
         # Mock required methods
         master.getScheduledAmpsBatterySize = Mock(return_value=100)
         master.getInterfaceModule = Mock(return_value=Mock(timeLastTx=time.time()))
-        
+
         status = master.getStatus()
-        
+
         assert status["chargeNowAmps"] == 32
         assert "chargeNowTimeEnd" in status
-    
+
     def test_get_status_without_charge_now(self, master):
         """Test getStatus when chargeNow is not active."""
         master.settings["chargeNowAmps"] = 0
         master.settings["chargeNowTimeEnd"] = 0
-        
+
         # Mock required methods
         master.getScheduledAmpsBatterySize = Mock(return_value=100)
         master.getInterfaceModule = Mock(return_value=Mock(timeLastTx=time.time()))
-        
+
         status = master.getStatus()
-        
+
         assert status.get("chargeNowAmps", 0) == 0
-        assert "chargeNowTimeEnd" not in status or status.get("chargeNowTimeEnd", 0) == 0
-    
+        assert (
+            "chargeNowTimeEnd" not in status or status.get("chargeNowTimeEnd", 0) == 0
+        )
+
     def test_charge_now_sets_correct_values(self, master):
         """Test that chargeNow sets correct settings values."""
         master.setChargeNowAmps(32)
         master.setChargeNowTimeEnd(3600)
-        
+
         assert master.settings["chargeNowAmps"] == 32
         assert master.settings["chargeNowTimeEnd"] > time.time()
-    
+
     def test_cancel_charge_now_clears_values(self, master):
         """Test that cancelChargeNow clears settings."""
         # First set charge now
         master.setChargeNowAmps(32)
         master.setChargeNowTimeEnd(3600)
         assert master.settings["chargeNowAmps"] == 32
-        
+
         # Then cancel
         master.resetChargeNowAmps()
-        
+
         assert master.settings["chargeNowAmps"] == 0
         assert master.settings["chargeNowTimeEnd"] == 0
 
 
 class TestSettingsEdgeCases:
     """Test edge cases in settings handling."""
-    
+
     @pytest.fixture
     def mock_config(self):
         """Create a mock configuration."""
@@ -574,54 +575,55 @@ class TestSettingsEdgeCases:
                 "settingsPath": "/tmp/test_settings",
             }
         }
-    
+
     @pytest.fixture
     def master(self, mock_config):
         """Create a TWCMaster instance for testing."""
         from TWCManager.TWCMaster import TWCMaster
+
         master = TWCMaster("AB", mock_config)
         master.registerModule = Mock()
         master.getModuleByName = Mock(return_value=Mock())
         master.getModulesByType = Mock(return_value=[])
         return master
-    
+
     def test_charge_now_with_very_high_amps(self, master):
         """Test chargeNow with very high amperage."""
         master.setChargeNowAmps(200)
         master.setChargeNowTimeEnd(3600)
         # Should be rejected as it's above wiringMaxAmpsAllTWCs (default 100 in mock)
         assert master.settings["chargeNowAmps"] == 0
-    
+
     def test_charge_now_with_very_long_duration(self, master):
         """Test chargeNow with very long duration."""
         master.setChargeNowAmps(32)
         master.setChargeNowTimeEnd(86400 * 7)
         assert master.settings["chargeNowTimeEnd"] > time.time() + 86400 * 6
-    
+
     def test_charge_now_with_minimum_amps(self, master):
         """Test chargeNow with minimum amperage."""
         master.setChargeNowAmps(1)
         master.setChargeNowTimeEnd(3600)
         assert master.settings["chargeNowAmps"] == 1
-    
+
     def test_charge_now_with_minimum_duration(self, master):
         """Test chargeNow with minimum duration."""
         master.setChargeNowAmps(32)
         master.setChargeNowTimeEnd(60)
         assert master.settings["chargeNowTimeEnd"] > time.time()
-    
+
     def test_multiple_charge_now_calls_override(self, master):
         """Test that multiple chargeNow calls override previous values."""
         master.setChargeNowAmps(32)
         master.setChargeNowTimeEnd(3600)
         first_end_time = master.settings["chargeNowTimeEnd"]
-        
+
         time.sleep(0.1)
-        
+
         master.setChargeNowAmps(24)
         master.setChargeNowTimeEnd(7200)
         second_end_time = master.settings["chargeNowTimeEnd"]
-        
+
         assert master.settings["chargeNowAmps"] == 24
         assert second_end_time > first_end_time
 
@@ -710,7 +712,6 @@ class TestSubtractChargerLoadGetMaxAmps:
         assert result < 12, f"Offer {result} A seems too high for available solar"
 
 
-
 class TestBackgroundChargeTasks:
     """Regression tests for multi-vehicle charge command deduplication."""
 
@@ -730,24 +731,16 @@ class TestBackgroundChargeTasks:
         return TWCMaster("AB", config)
 
     def test_stop_tasks_for_different_vins_are_queued_independently(self, master):
-        master.queue_background_task(
-            {"cmd": "charge", "charge": False, "vin": "VIN_A"}
-        )
-        master.queue_background_task(
-            {"cmd": "charge", "charge": False, "vin": "VIN_B"}
-        )
+        master.queue_background_task({"cmd": "charge", "charge": False, "vin": "VIN_A"})
+        master.queue_background_task({"cmd": "charge", "charge": False, "vin": "VIN_B"})
 
         assert master.backgroundTasksQueue.qsize() == 2
         assert ("charge", "VIN_A") in master.backgroundTasksCmds
         assert ("charge", "VIN_B") in master.backgroundTasksCmds
 
     def test_repeated_stop_for_same_vin_is_deduplicated(self, master):
-        master.queue_background_task(
-            {"cmd": "charge", "charge": False, "vin": "VIN_A"}
-        )
-        master.queue_background_task(
-            {"cmd": "charge", "charge": False, "vin": "VIN_A"}
-        )
+        master.queue_background_task({"cmd": "charge", "charge": False, "vin": "VIN_A"})
+        master.queue_background_task({"cmd": "charge", "charge": False, "vin": "VIN_A"})
 
         assert master.backgroundTasksQueue.qsize() == 1
 
@@ -806,9 +799,7 @@ class TestBackgroundChargeTasks:
 
     def test_stop_urgent_lane_supersedes_queued_start_for_same_vin(self, master):
         master.queue_background_task({"cmd": "saveSettings"})
-        master.queue_background_task(
-            {"cmd": "charge", "charge": True, "vin": "VIN_A"}
-        )
+        master.queue_background_task({"cmd": "charge", "charge": True, "vin": "VIN_A"})
 
         master.stopCarsCharging("VIN_A")
 
@@ -821,9 +812,7 @@ class TestBackgroundChargeTasks:
         master.doneBackgroundTask(normal_task)
 
     def test_stop_runs_while_start_is_active(self, master):
-        master.queue_background_task(
-            {"cmd": "charge", "charge": True, "vin": "VIN_A"}
-        )
+        master.queue_background_task({"cmd": "charge", "charge": True, "vin": "VIN_A"})
         active_start = master.getBackgroundTask()
 
         master.stopCarsCharging("VIN_A")
@@ -845,6 +834,62 @@ class TestBackgroundChargeTasks:
         second_stop = master.getUrgentStop()
         assert second_stop is not first_stop
         master.doneUrgentStop(second_stop)
+
+    def test_prolonged_zero_current_policy_requests_stop_and_soc_fallback(self, master):
+        from TWCManager.Policy.Policy import Policy
+
+        master.config["config"].update(
+            {
+                "chargeNowLimit": 100,
+                "scheduledLimit": 80,
+                "greenEnergyLimit": 60,
+                "nonScheduledLimit": 50,
+            }
+        )
+        master.config["policy"] = {
+            "override": [
+                {
+                    "name": "Stop",
+                    "match": [],
+                    "condition": [],
+                    "value": [],
+                    "charge_amps": 0,
+                    "charge_limit": 80,
+                }
+            ]
+        }
+        vehicle_api = Mock(minBatteryLevelAtHome=75)
+        vehicle_api.getCarApiVehicles.return_value = []
+        master.registerModule(
+            {"name": "TeslaAPI", "type": "Vehicle", "ref": vehicle_api}
+        )
+        policy = Policy(master)
+        master.registerModule({"name": "Policy", "type": "Policy", "ref": policy})
+        start = datetime(2026, 1, 1)
+
+        for elapsed in (0, 11, 60, 3600):
+            with patch("TWCManager.TWCMaster.datetime") as clock:
+                clock.max = datetime.max
+                clock.now.return_value = start + timedelta(seconds=elapsed)
+                policy.applyPolicyImmediately()
+                master.stopCarsCharging("VIN_A")
+                policy.applyPolicyImmediately()
+
+            assert master.getMaxAmpsToDivideAmongSlaves() == 0
+            assert master.urgentStopQueue.qsize() == 1
+            stop_task = master.getUrgentStop()
+            assert stop_task == {"cmd": "charge", "charge": False, "vin": "VIN_A"}
+            master.doneUrgentStop(stop_task)
+            tasks = []
+            while not master.backgroundTasksQueue.empty():
+                task = master.getBackgroundTask()
+                tasks.append(task)
+                master.doneBackgroundTask(task)
+            assert {"cmd": "updateStatus"} in tasks
+            assert {
+                "cmd": "applyChargeLimit",
+                "limit": 80 if elapsed == 0 else 74,
+            } in tasks
 
 
 class TestGracefulShutdown:
@@ -938,7 +983,7 @@ class TestTWCMasterVehicleIdentityLifecycle:
             vinQueryAttempt=3,
             lastChargingStart=80,
         )
-        master = Mock(stopTimeout=datetime.max)
+        master = Mock()
         master.getSlaveTWCs.return_value = [slave]
         master.getModulesByType.return_value = []
 
@@ -1103,3 +1148,59 @@ class TestEVSEPowerDistribution:
 
         assert [evse.target for evse in evses] == [0, 0]
 
+
+class TestChargeLimitDurability:
+    @pytest.mark.parametrize("failure", ["fsync", "replace", "directory_fsync"])
+    def test_failed_durability_never_writes_vehicle_and_retry_restores_owner(
+        self, tmp_path, failure
+    ):
+        import os
+        import threading
+        from TWCManager.TWCMaster import TWCMaster
+
+        def restarted_master():
+            master = TWCMaster.__new__(TWCMaster)
+            master.config = {"config": {"settingsPath": str(tmp_path)}}
+            master.settings = {}
+            master.chargeLimitLock = threading.Lock()
+            return master
+
+        live = [80]
+        writes = []
+
+        def write_limit(value):
+            writes.append(value)
+            live[0] = value
+            return True
+
+        real_fsync = os.fsync
+        calls = [0]
+
+        def failing_sync(fd):
+            calls[0] += 1
+            if failure == "fsync" or calls[0] == 2:
+                raise OSError("Simulated durability failure")
+            return real_fsync(fd)
+
+        operation = "replace" if failure == "replace" else "fsync"
+        effect = (
+            OSError("Simulated replace failure")
+            if failure == "replace"
+            else failing_sync
+        )
+        with patch("TWCManager.TWCMaster.os." + operation, side_effect=effect):
+            assert not restarted_master().applyChargeLimitTransaction(
+                "VIN", 50, lambda: live[0], write_limit
+            )
+        assert live[0] == 80
+        assert writes == []
+
+        assert restarted_master().applyChargeLimitTransaction(
+            "VIN", 50, lambda: live[0], write_limit
+        )
+        assert live[0] == 50
+        assert restarted_master().applyChargeLimitTransaction(
+            "VIN", -1, lambda: live[0], write_limit
+        )
+        assert live[0] == 80
+        assert writes == [50, 80]
