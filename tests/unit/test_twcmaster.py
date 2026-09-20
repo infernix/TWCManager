@@ -996,3 +996,110 @@ class TestTWCMasterVehicleIdentityLifecycle:
         master.queue_background_task.assert_not_called()
         assert slave.lastVINQuery == 0
         assert slave.vinQueryAttempt == 0
+
+
+class TestEVSEPowerDistribution:
+    class EVSE:
+        def __init__(self, maximum=9600, minimum=1200, controllers=None):
+            self.maxPower = maximum
+            self.minPower = minimum
+            self.controllers = controllers or ["TeslaAPIController"]
+            self.isLocal = True
+            self.wantsToCharge = True
+            self.isReadOnly = False
+            self.target = None
+
+        def setTargetPower(self, watts):
+            self.target = watts
+
+    @pytest.fixture
+    def master(self):
+        from TWCManager.TWCMaster import TWCMaster
+
+        master = TWCMaster(
+            "AB", {"config": {"defaultVoltage": 240, "wiringMaxAmpsAllTWCs": 80}}
+        )
+        master.getModulesByType = Mock(
+            return_value=[
+                {"name": "TeslaAPIController", "ref": Mock(maxPower=float("inf"))},
+            ]
+        )
+        master.getMaxAmpsToDivideAmongSlaves = Mock(return_value=40)
+        master.getDedupedEVSEs = Mock()
+        return master
+
+    def test_every_evse_receives_fair_share(self, master):
+        evses = [self.EVSE() for _ in range(3)]
+        master.getDedupedEVSEs.return_value = evses
+
+        master.distributeEVSEPower()
+
+        assert [evse.target for evse in evses] == [3200, 3200, 3200]
+
+    def test_unused_capacity_is_redistributed(self, master):
+        evses = [self.EVSE(), self.EVSE(maximum=2400), self.EVSE()]
+        master.getDedupedEVSEs.return_value = evses
+        master.getMaxAmpsToDivideAmongSlaves.return_value = 50
+
+        master.distributeEVSEPower()
+
+        assert [evse.target for evse in evses] == [4800, 2400, 4800]
+
+    @pytest.mark.parametrize("reduced_amps, expected", [(10, 1200), (0, 0)])
+    def test_budget_reduction_replaces_all_old_targets(
+        self, master, reduced_amps, expected
+    ):
+        evses = [self.EVSE(), self.EVSE()]
+        master.getDedupedEVSEs.return_value = evses
+        master.distributeEVSEPower()
+        assert [evse.target for evse in evses] == [4800, 4800]
+
+        master.getMaxAmpsToDivideAmongSlaves.return_value = reduced_amps
+        master.distributeEVSEPower()
+
+        assert [evse.target for evse in evses] == [expected, expected]
+
+    def test_below_minimum_share_is_available_to_remaining_evse(self, master):
+        evses = [self.EVSE(), self.EVSE()]
+        master.getDedupedEVSEs.return_value = evses
+        master.getMaxAmpsToDivideAmongSlaves.return_value = 5
+
+        master.distributeEVSEPower()
+
+        assert [evse.target for evse in evses] == [0, 1200]
+
+    def test_controller_limits_account_for_all_memberships(self, master):
+        evses = [
+            self.EVSE(controllers=["Gen2TWCs", "TeslaAPIController"]),
+            self.EVSE(controllers=["Gen2TWCs"]),
+            self.EVSE(),
+        ]
+        master.getDedupedEVSEs.return_value = evses
+        master.getModulesByType.return_value.append(
+            {"name": "Gen2TWCs", "ref": Mock(maxPower=3600)}
+        )
+
+        master.distributeEVSEPower()
+
+        assert [evse.target for evse in evses] == [1800, 1800, 6000]
+
+        master.getModulesByType.return_value[1]["ref"].maxPower = 0
+        master.distributeEVSEPower()
+
+        assert [evse.target for evse in evses] == [0, 0, 9600]
+
+    def test_excluded_evse_target_is_cleared(self, master):
+        evses = [self.EVSE(), self.EVSE()]
+        master.getDedupedEVSEs.return_value = evses
+        master.distributeEVSEPower()
+
+        evses[1].wantsToCharge = False
+        master.distributeEVSEPower()
+
+        assert [evse.target for evse in evses] == [9600, 0]
+
+        evses[0].wantsToCharge = False
+        master.distributeEVSEPower()
+
+        assert [evse.target for evse in evses] == [0, 0]
+

@@ -113,10 +113,8 @@ class TWCSlave:
 
     def _vehicle_present_for_api_control(self):
         """Return whether the heartbeat proves a vehicle is connected."""
-        return (
-            self.reportedAmpsActual >= 1.0
-            or self.reportedState not in (0x00, 0x02)
-        )
+        return self.reportedAmpsActual >= 1.0 or self.reportedState not in (0x00, 0x02)
+
     def _queue_current_vehicle_vin_query(self):
         if (
             self.currentVIN
@@ -164,7 +162,6 @@ class TWCSlave:
             self.APIcontrol = False
             return None
 
-
         self.APIcontrol = True
         self.vehicleRateRaised = False
         self.__vehicleRateRaiseAttemptTime = 0
@@ -180,10 +177,7 @@ class TWCSlave:
 
         if (
             int(desiredAmpsOffered) == self.__lastAPIAmpsValue
-            and (
-                self.__lastAPIAmpsRepeat > 50
-                or self.__lastAPIAmpsRepeat % 10 != 0
-            )
+            and (self.__lastAPIAmpsRepeat > 50 or self.__lastAPIAmpsRepeat % 10 != 0)
         ) or self.__lastAPIAmpsRequest > time.time() - 15:
             # Some requests don't change the vehicle's charge rate. Repeat one
             # in ten requests, up to 50 times, no more often than every 15s.
@@ -572,6 +566,29 @@ class TWCSlave:
         if len(self.master.getMasterHeartbeatOverride()) >= 7:
             self.masterHeartbeatData = self.master.getMasterHeartbeatOverride()
 
+        # Recheck even cached/no-change heartbeats: HA may have reduced the
+        # budget since the last received slave heartbeat or distribution pass.
+        data = self.masterHeartbeatData
+        requested = self.lastAmpsOffered
+        if data[0] in (0x05, 0x09):
+            requested = (data[1] * 256 + data[2]) / 100
+        safe = self.set_last_amps_offered(requested)
+        if safe < requested or safe == 0:
+            hundredths = int(safe * 100)
+            self.masterHeartbeatData = bytearray(
+                [
+                    0x09 if self.protocolVersion == 2 else 0x05,
+                    hundredths >> 8,
+                    hundredths & 0xFF,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]
+            )
+
         if self.protocolVersion == 2:
             # TODO: Start and stop charging using protocol 2 commands to TWC
             # instead of car api if I ever figure out how.
@@ -659,9 +676,7 @@ class TWCSlave:
                         + str(self.reportedAmpsActual)
                         + " < 4"
                     )
-                    self.master.cancelStopCarsCharging(
-                        self.currentVIN or self.lastVIN
-                    )
+                    self.master.cancelStopCarsCharging(self.currentVIN or self.lastVIN)
                 else:
                     # Car is trying to charge, so stop it via car API.
                     # car_api_charge() will prevent telling the car to start or stop
@@ -751,7 +766,7 @@ class TWCSlave:
         if self.lastAmpsOffered < 0:
             self.lastAmpsOffered = self.reportedAmpsMax
 
-        # If power starts flowing, check whether a car has arrived
+        # Notify policy webhooks when power starts flowing.
         if (
             self.reportedAmpsActualSignificantChangeMonitor < 3
             and self.reportedAmpsActual > 3
@@ -759,7 +774,7 @@ class TWCSlave:
             self.master.getModuleByName("Policy").fireWebhook("start")
             self.master.queue_background_task({"cmd": "checkArrival"})
 
-        # If power drops off, check whether a car leaves in the next little while
+        # Notify policy webhooks when power drops off.
         if (
             self.reportedAmpsActualSignificantChangeMonitor > 2
             and self.reportedAmpsActual < 2
@@ -1210,63 +1225,29 @@ class TWCSlave:
             + ")"
         )
 
-        if desiredAmpsOffered != self.lastAmpsOffered:
-            oldLastAmpsOffered = self.lastAmpsOffered
-            self.lastAmpsOffered = desiredAmpsOffered
-
-            # Set totalAmpsAllTWCs to the total amps all TWCs are actually using
-            # minus amps this TWC is using, plus amps this TWC wants to use.
-            totalAmpsAllTWCs = (
-                self.master.getTotalAmpsInUse()
-                - self.reportedAmpsActual
-                + self.lastAmpsOffered
-            )
-            if totalAmpsAllTWCs > self.config["config"]["wiringMaxAmpsAllTWCs"]:
-                # totalAmpsAllTWCs would exceed wiringMaxAmpsAllTWCs if we
-                # allowed this TWC to use desiredAmpsOffered.  Instead, try
-                # offering as many amps as will increase total_amps_actual_all_twcs()
-                # up to wiringMaxAmpsAllTWCs.
-                self.lastAmpsOffered = int(
-                    self.config["config"]["wiringMaxAmpsAllTWCs"]
-                    - (self.master.getTotalAmpsInUse() - self.reportedAmpsActual)
-                )
-
-                if self.lastAmpsOffered < self.minAmpsTWCSupports:
-                    # Always offer at least minAmpsTWCSupports amps.
-                    # See notes in receive_slave_heartbeat() beneath
-                    # 'if(maxAmpsToDivideAmongSlaves / numCarsCharging > minAmpsToOffer):'
-                    self.lastAmpsOffered = self.minAmpsTWCSupports
-
-                logger.info(
-                    "WARNING: Offering slave TWC %02X%02X %.1fA instead of "
-                    "%.1fA to avoid overloading wiring shared by all TWCs."
-                    % (
-                        self.TWCID[0],
-                        self.TWCID[1],
-                        self.lastAmpsOffered,
-                        desiredAmpsOffered,
-                    )
-                )
-
-            if self.lastAmpsOffered > self.wiringMaxAmps:
-                # We reach this case frequently in some configurations, such as
-                # when two 80A TWCs share a 125A line.  Therefore, don't print
-                # an error.
-                self.lastAmpsOffered = self.wiringMaxAmps
-                logger.debug(
-                    "Offering slave TWC %02X%02X %.1fA instead of "
-                    "%.1fA to avoid overloading the TWC rated at %.1fA."
-                    % (
-                        self.TWCID[0],
-                        self.TWCID[1],
-                        self.lastAmpsOffered,
-                        desiredAmpsOffered,
-                        self.wiringMaxAmps,
-                    )
-                )
-
-            if self.lastAmpsOffered != oldLastAmpsOffered:
-                self.timeLastAmpsOfferedChanged = time.time()
+        # Reserve both outstanding offers and actual draw: a car can still be
+        # ramping down, or can start taking an offer it has not yet used.
+        budget = max(
+            0,
+            min(
+                self.master.getMaxAmpsToDivideAmongSlaves(),
+                self.config["config"]["wiringMaxAmpsAllTWCs"],
+            ),
+        )
+        reserved = sum(
+            max(0, other.lastAmpsOffered, other.reportedAmpsActual)
+            for other in self.master.getSlaveTWCs()
+            if other.TWCID != self.TWCID
+        )
+        safe = max(
+            0, int(min(desiredAmpsOffered, self.wiringMaxAmps, budget - reserved))
+        )
+        minimum = max(self.minAmpsTWCSupports, self.config["config"]["minAmpsPerTWC"])
+        if safe < minimum or not self._vehicle_present_for_api_control():
+            safe = 0
+        if safe != self.lastAmpsOffered:
+            self.lastAmpsOffered = safe
+            self.timeLastAmpsOfferedChanged = time.time()
 
         self._publishStatus("amps_offered", "ampsOffered", self.lastAmpsOffered, "A")
         self._publishStatus("amps_desired", "ampsDesired", desiredAmpsOffered, "A")

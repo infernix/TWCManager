@@ -73,7 +73,7 @@ class MergedEVSE(EVSEInstance):
 
     @property
     def wantsToCharge(self) -> bool:
-        return any(e.wantsToCharge for e in self.evses)
+        return any(e.wantsToCharge for e in self._prefer_local())
 
     @property
     def currentAmps(self) -> float:
@@ -110,13 +110,23 @@ class MergedEVSE(EVSEInstance):
 
     @property
     def minPower(self) -> float:
-        # Must satisfy the highest minimum across all underlying EVSEs
-        return max(e.minPower for e in self.evses)
+        # With local control, API pilot limits describe the previous offer,
+        # not a second independent hardware constraint.
+        targets = (
+            self.evses
+            if int(self.master.settings.get("chargeRateControl", 1)) == 2
+            else self._prefer_local()
+        )
+        return max(e.minPower for e in targets)
 
     @property
     def maxPower(self) -> float:
-        # Constrained by the lowest maximum (the binding limit)
-        return min(e.maxPower for e in self.evses)
+        targets = (
+            self.evses
+            if int(self.master.settings.get("chargeRateControl", 1)) == 2
+            else self._prefer_local()
+        )
+        return min(e.maxPower for e in targets)
 
     # ------------------------------------------------------------------
     # EVSEInstance: optional properties

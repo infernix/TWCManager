@@ -638,9 +638,8 @@ class TWCMaster:
         - Gen2TWC._evseTargetAmps is set; the RS485 heartbeat then sends it.
         - TeslaAPIEVSE.setTargetPower() has been called (→ setChargeRate API call).
 
-        Only runs when at least one EVSEController is registered (i.e. the new
-        infrastructure is active).  Falls back gracefully to the existing per-slave
-        heartbeat distribution when no controllers other than Gen2TWCs are registered.
+        Only runs when a controller other than Gen2TWCs is registered. Pure Gen2
+        deployments use the per-slave heartbeat distribution instead.
 
         Ported from ngardiner/TWCManager#483 (MikeBishop).
         """
@@ -648,14 +647,16 @@ class TWCMaster:
         if not controllers:
             return
 
-        # Only activate the centralized distributor when TeslaAPIController is
-        # present — otherwise the existing per-slave heartbeat logic is sufficient
-        # and more battle-tested for pure Gen2 deployments.
+        # Keep pure Gen2 deployments on the per-slave heartbeat distributor.
         non_gen2 = [c for c in controllers if c["name"] != "Gen2TWCs"]
         if not non_gen2:
             return
 
         evses = self.getDedupedEVSEs()
+        # A Gen2 site's shared allowance belongs to its physical connectors.
+        # An API-only vehicle at home is not proof of a plugged-in load.
+        if any(c["name"] == "Gen2TWCs" for c in controllers):
+            evses = [e for e in evses if e.isLocal]
         wants_power = [e for e in evses if e.wantsToCharge and not e.isReadOnly]
 
         if not wants_power:
@@ -685,10 +686,8 @@ class TWCMaster:
         remaining_watts = available_watts
         pending = sorted(wants_power, key=lambda e: e.maxPower)
 
-        for evse in pending:
-            if not pending:
-                break
-            fair_share = remaining_watts / len(pending)
+        for index, evse in enumerate(pending):
+            fair_share = remaining_watts / (len(pending) - index)
 
             # Constrain by EVSE capacity
             offer = min(fair_share, evse.maxPower)
@@ -714,7 +713,6 @@ class TWCMaster:
                     controller_counts[ctrl_name] = max(
                         0, controller_counts[ctrl_name] - 1
                     )
-            pending.remove(evse)
 
         # Zero out EVSEs that don't want power
         for evse in evses:

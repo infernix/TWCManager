@@ -7,6 +7,8 @@ participate in the controller-agnostic power distribution algorithm.
 Ported from ngardiner/TWCManager#483 (MikeBishop); adapted for current main.
 """
 
+import time
+
 from TWCManager.EVSEInstance.EVSEInstance import EVSEInstance
 from TWCManager.TWCSlave import TWCSlave
 
@@ -80,12 +82,18 @@ class Gen2TWC(EVSEInstance, TWCSlave):
 
     @property
     def wantsToCharge(self) -> bool:
-        """True when a vehicle is plugged in and willing to accept power.
+        """Require fresh heartbeat evidence of a physically connected vehicle.
 
-        TWC heartbeat: reportedAmpsMax is non-zero once the vehicle has
-        communicated its maximum charge rate (i.e. it's plugged in and awake).
+        Offered capacity and cached VINs do not prove presence. The existing
+        heartbeat predicate also recognizes an idle car before its VIN arrives.
         """
-        return self.reportedAmpsMax > 0 or self.reportedAmpsActual > 0
+        timeout = (
+            self.config.get("interfaces", {}).get("RS485", {}).get("slaveTimeout", 26)
+        )
+        return (
+            self._vehicle_present_for_api_control()
+            and 0 <= time.time() - self.timeLastRx < timeout
+        )
 
     @property
     def currentAmps(self) -> float:
@@ -93,13 +101,18 @@ class Gen2TWC(EVSEInstance, TWCSlave):
 
     @property
     def currentVoltage(self) -> list:
-        """Per-phase voltages [A, B, C].  Falls back to configured default when
-        the TWC has not yet reported voltage measurements."""
+        """Use measured voltages, filling missing configured supply phases.
+
+        Reconnects can precede voltage telemetry. Treating a three-phase supply
+        as single-phase then would turn the watt allocation into triple the amps.
+        """
         phases = [self.voltsPhaseA, self.voltsPhaseB, self.voltsPhaseC]
-        if not any(phases):
-            default_v = self.configConfig.get("defaultVoltage", 240)
-            phases[0] = default_v
-        return phases
+        phase_count = self.configConfig.get("numberOfPhases", 1)
+        default_v = self.configConfig.get("defaultVoltage", 240)
+        return [
+            voltage if voltage > 0 else default_v if index < phase_count else 0
+            for index, voltage in enumerate(phases)
+        ]
 
     @property
     def currentPower(self) -> float:
