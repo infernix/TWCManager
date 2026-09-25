@@ -7,6 +7,7 @@
 import logging
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from TWCManager.Logging.LoggerFactory import LoggerFactory
@@ -212,6 +213,57 @@ class VehiclePriority:
             "status": "updated" if changed else "unchanged",
         }
 
+    def _scheduleDiagnostics(self, vin, action, date=None, start=None, end=None):
+        context = {
+            "operationID": uuid.uuid4().hex,
+            "vin": vin,
+            "action": action,
+            "date": date,
+            "start": start,
+            "end": end,
+            "backend": None,
+            "started": time.monotonic(),
+        }
+        self._logSchedule(context, "start")
+        return context
+
+    @staticmethod
+    def _logSchedule(context, phase, status="pending", reason=None):
+        context["phase"] = phase
+        log = logger.warning if status == "failed" else logger.info
+        log(
+            "Charge schedule operationID=%s vin=%s action=%s date=%s "
+            "start=%s end=%s backend=%s phase=%s status=%s elapsed=%.3fs reason=%s",
+            context["operationID"],
+            context["vin"],
+            context["action"],
+            context["date"],
+            context["start"],
+            context["end"],
+            context["backend"],
+            phase,
+            status,
+            time.monotonic() - context["started"],
+            reason,
+        )
+
+    def _scheduleConnection(self, vin, context):
+        try:
+            self._requireHomeChargerConnection(vin)
+        except Exception as exc:
+            self._logSchedule(
+                context,
+                "connection",
+                "failed",
+                (
+                    "home_charger_ineligible"
+                    if type(exc) is RuntimeError
+                    else type(exc).__name__
+                ),
+            )
+            raise
+        self._logSchedule(context, "connection", "eligible")
+
     def _requireHomeChargerConnection(self, vin):
         """Use live Wall Connector identity, never cached vehicle location."""
         twc = self.master.getTWCbyVIN(vin)
@@ -228,7 +280,7 @@ class VehiclePriority:
         ):
             raise RuntimeError("Vehicle is not connected to a home Wall Connector")
 
-    def _scheduleOperation(self, vin, method_name, operation):
+    def _scheduleOperation(self, vin, method_name, operation, context):
         """Retry a whole reconciliation, never a stale individual write."""
         priority = 100
         errors = []
@@ -238,33 +290,44 @@ class VehiclePriority:
             )
             if not backend or not name:
                 break
+            context["backend"] = name
             if self._skip_module_for_command(name, method_name):
+                self._logSchedule(context, "backend", "skipped", "command_policy")
                 continue
             if not callable(getattr(backend, "getChargeSchedules", None)):
+                self._logSchedule(
+                    context, "backend", "skipped", "schedule_read_unsupported"
+                )
                 continue
-            self._requireHomeChargerConnection(vin)
+            self._scheduleConnection(vin, context)
+            self._logSchedule(context, "backend", "attempt")
             try:
                 result = operation(backend)
             except Exception as exc:
                 failures = self.master.stats["moduleFailures"]
                 failures[name] = failures.get(name, 0) + 1
                 errors.append(f"{name}: {exc}")
-                logger.warning(
-                    "Charge schedule reconciliation failed via %s: %s", name, exc
+                self._logSchedule(
+                    context, context["phase"], "failed", type(exc).__name__
                 )
                 continue
             successes = self.master.stats["moduleSuccess"]
             successes[name] = successes.get(name, 0) + 1
             result["backend"] = name
+            result["operationID"] = context["operationID"]
+            self._logSchedule(context, "complete", result.get("status", "read"))
             return result
         detail = "; ".join(errors) or "no permitted schedule backend is available"
+        self._logSchedule(context, "complete", "failed", "backends_exhausted")
         raise RuntimeError(f"Vehicle charge schedule operation failed ({detail})")
 
-    def _readChargeSchedules(self, backend, vin):
-        self._requireHomeChargerConnection(vin)
+    def _readChargeSchedules(self, backend, vin, context, phase="read"):
+        self._scheduleConnection(vin, context)
+        self._logSchedule(context, phase)
         state = backend.getChargeSchedules(vin)
         schedules = self._vehicleChargeSchedules(state)
         if schedules is None:
+            self._logSchedule(context, phase, "failed", "schedule_state_unreadable")
             raise RuntimeError("Vehicle charge schedules could not be read")
         return state, schedules
 
@@ -312,6 +375,9 @@ class VehiclePriority:
             "longitude": longitude,
         }
         removed_ids = []
+        context = self._scheduleDiagnostics(
+            vin, "set", schedule_day.isoformat(), start_time, end_time
+        )
 
         def matches(schedules):
             return len(schedules) == 1 and self._chargeScheduleMatches(
@@ -319,30 +385,43 @@ class VehiclePriority:
             )
 
         def reconcile(backend):
-            _, current = self._readChargeSchedules(backend, vin)
+            _, current = self._readChargeSchedules(backend, vin, context)
+            self._logSchedule(context, "validate_schedule_ids")
             schedule_ids = self._scheduleIDs(current)
             unchanged = matches(current)
             if unchanged:
                 schedule_id = schedule_ids[0]
             else:
                 for old_id in schedule_ids:
-                    self._requireHomeChargerConnection(vin)
+                    self._scheduleConnection(vin, context)
+                    self._logSchedule(context, "remove")
                     if not backend.removeChargeSchedule(vin, old_id):
+                        self._logSchedule(
+                            context, "remove", "failed", "remove_not_acknowledged"
+                        )
                         raise RuntimeError(
                             f"Vehicle did not remove charge schedule {old_id}"
                         )
                     removed_ids.append(old_id)
-                self._requireHomeChargerConnection(vin)
+                self._scheduleConnection(vin, context)
+                self._logSchedule(context, "add")
                 schedule_id = backend.addChargeSchedule(vin, desired)
                 if not schedule_id:
+                    self._logSchedule(context, "add", "failed", "add_not_acknowledged")
                     raise RuntimeError("Vehicle did not accept charge schedule command")
-                _, confirmed = self._readChargeSchedules(backend, vin)
+                _, confirmed = self._readChargeSchedules(
+                    backend, vin, context, "confirm_exactly_one_enabled_schedule"
+                )
                 if not matches(confirmed) or str(confirmed[0].get("id")) != str(
                     schedule_id
                 ):
+                    self._logSchedule(
+                        context, "confirm", "failed", "schedule_readback_mismatch"
+                    )
                     raise RuntimeError(
                         "Vehicle did not confirm exactly one enabled cheap-hours schedule"
                     )
+            self._logSchedule(context, "confirm", "confirmed")
             vehicle_settings["managedChargeSchedules"] = {
                 schedule_day.isoformat(): {
                     "id": schedule_id,
@@ -360,49 +439,68 @@ class VehiclePriority:
                 "status": "unchanged" if unchanged and not removed_ids else "updated",
             }
 
+        self._logSchedule(context, "lock", "waiting")
         with self._schedule_lock:
-            self._requireHomeChargerConnection(vin)
+            self._logSchedule(context, "lock", "acquired")
+            self._scheduleConnection(vin, context)
             # Failed or unconfirmed writes must not permit an unscheduled start.
             vehicle_settings["managedChargeSchedulingEnabled"] = True
             vehicle_settings["managedChargeSchedules"] = {}
             self.master.queue_background_task({"cmd": "saveSettings"})
-            return self._scheduleOperation(vin, "setManagedChargeSchedule", reconcile)
+            return self._scheduleOperation(
+                vin, "setManagedChargeSchedule", reconcile, context
+            )
 
     def clearManagedChargeSchedule(self, vin):
         vehicle_settings = self._getVehicleSettings(vin)
         removed_ids = []
+        context = self._scheduleDiagnostics(vin, "clear")
 
         def reconcile(backend):
-            _, current = self._readChargeSchedules(backend, vin)
+            _, current = self._readChargeSchedules(backend, vin, context)
+            self._logSchedule(context, "validate_schedule_ids")
             schedule_ids = self._scheduleIDs(current)
             for schedule_id in schedule_ids:
-                self._requireHomeChargerConnection(vin)
+                self._scheduleConnection(vin, context)
+                self._logSchedule(context, "remove")
                 if not backend.removeChargeSchedule(vin, schedule_id):
+                    self._logSchedule(
+                        context, "remove", "failed", "remove_not_acknowledged"
+                    )
                     raise RuntimeError(
                         f"Vehicle did not remove charge schedule {schedule_id}"
                     )
                 removed_ids.append(schedule_id)
             if schedule_ids:
-                _, confirmed = self._readChargeSchedules(backend, vin)
+                _, confirmed = self._readChargeSchedules(
+                    backend, vin, context, "confirm_all_schedules_cleared"
+                )
                 if confirmed:
+                    self._logSchedule(context, "confirm", "failed", "schedules_remain")
                     raise RuntimeError("Vehicle did not confirm all schedules cleared")
+            self._logSchedule(context, "confirm", "confirmed")
             return {
                 "vin": vin,
                 "removedScheduleIDs": removed_ids,
                 "status": "cleared",
             }
 
+        self._logSchedule(context, "lock", "waiting")
         with self._schedule_lock:
-            self._requireHomeChargerConnection(vin)
+            self._logSchedule(context, "lock", "acquired")
+            self._scheduleConnection(vin, context)
             vehicle_settings["managedChargeSchedules"] = {}
             self.master.queue_background_task({"cmd": "saveSettings"})
-            return self._scheduleOperation(vin, "clearManagedChargeSchedule", reconcile)
+            return self._scheduleOperation(
+                vin, "clearManagedChargeSchedule", reconcile, context
+            )
 
     def getManagedChargeScheduleState(self, vin):
         vehicle_settings = self._getVehicleSettings(vin)
+        context = self._scheduleDiagnostics(vin, "get")
 
         def read_state(backend):
-            state, _ = self._readChargeSchedules(backend, vin)
+            state, _ = self._readChargeSchedules(backend, vin, context)
             return {
                 "vin": vin,
                 "enabled": vehicle_settings.get(
@@ -412,9 +510,11 @@ class VehiclePriority:
                 "vehicleState": state,
             }
 
+        self._logSchedule(context, "lock", "waiting")
         with self._schedule_lock:
+            self._logSchedule(context, "lock", "acquired")
             return self._scheduleOperation(
-                vin, "getManagedChargeScheduleState", read_state
+                vin, "getManagedChargeScheduleState", read_state, context
             )
 
     def __getattr__(self, name):

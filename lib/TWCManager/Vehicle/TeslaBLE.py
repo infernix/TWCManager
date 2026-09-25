@@ -920,8 +920,14 @@ class TeslaBLE:
 
     def _fetch_state_json_unlocked(self, vin, state_type):
         if not self.binaryPath or not os.path.isfile(self.binaryPath):
+            if state_type == "charge-schedule":
+                logger.warning(
+                    "BLE schedule read vin=%s reason=binary_unavailable", vin
+                )
             return None
         if not self.master.settings.get("Vehicles", {}).get(vin):
+            if state_type == "charge-schedule":
+                logger.warning("BLE schedule read vin=%s reason=unknown_vehicle", vin)
             return None
 
         self.sendPrivateKey(vin)
@@ -944,13 +950,27 @@ class TeslaBLE:
                 command_string, timeout=self.commandTimeout
             )
             if stdout is None or return_code != 0:
+                if state_type == "charge-schedule":
+                    logger.warning(
+                        "BLE schedule read vin=%s reason=command_failed return_code=%s output_missing=%s",
+                        vin,
+                        return_code,
+                        stdout is None,
+                    )
                 logger.debug(
                     f"BLE state {state_type} failed for {vin} (rc={return_code})"
                 )
                 return None
             return json.loads(stdout.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as e:
-            logger.debug(f"BLE state {state_type} JSON parse error for {vin}: {e}")
+            if state_type == "charge-schedule":
+                logger.warning(
+                    "BLE schedule read vin=%s reason=parse_failed error_type=%s",
+                    vin,
+                    type(e).__name__,
+                )
+            else:
+                logger.debug(f"BLE state {state_type} JSON parse error for {vin}: {e}")
             return None
         finally:
             self._ensure_pipe_closed()
@@ -969,6 +989,7 @@ class TeslaBLE:
         """Read the vehicle's complete schedule state through BLE."""
         with self._command_lock:
             if not self.wakeVehicle(vin):
+                logger.warning("BLE schedule read vin=%s reason=wake_failed", vin)
                 return None
             return self._fetch_state_json_unlocked(vin, "charge-schedule")
 

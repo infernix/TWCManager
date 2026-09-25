@@ -465,11 +465,12 @@ def add_owner_backend(controller, ble, vehicle):
     return api
 
 
-def test_ble_capacity_failure_falls_back_to_owner_schedule(schedule_car):
+def test_ble_capacity_failure_falls_back_to_owner_schedule(schedule_car, caplog):
     controller, ble, day, vehicle = schedule_car
     api = add_owner_backend(controller, ble, vehicle)
     ble.wakeVehicle.return_value = False
     vehicle.append(vehicle_schedule(day, 1710000000, enabled=False))
+    caplog.set_level("INFO")
 
     result = controller.setManagedChargeSchedule(
         "TESTVIN", day.isoformat(), "01:00", "03:00"
@@ -481,6 +482,29 @@ def test_ble_capacity_failure_falls_back_to_owner_schedule(schedule_car):
         "TESTVIN", datetime.combine(day, datetime.strptime("02:00", "%H:%M").time())
     )
     assert api.getChargeSchedules.call_count == 2
+    operation_id = result["operationID"]
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if f"operationID={operation_id} " in record.getMessage()
+    ]
+    assert any(
+        "backend=TeslaBLE" in message and "status=failed" in message
+        for message in messages
+    )
+    assert any(
+        "backend=TeslaAPI" in message and "phase=confirm status=confirmed" in message
+        for message in messages
+    )
+    assert any(
+        "backend=TeslaAPI" in message and "phase=complete status=updated" in message
+        for message in messages
+    )
+    assert any(
+        f"date={day.isoformat()} start=01:00 end=03:00" in message
+        and "vin=TESTVIN" in message
+        for message in messages
+    )
 
 
 def test_owner_reconciles_partial_ble_write_without_duplicate(schedule_car):
