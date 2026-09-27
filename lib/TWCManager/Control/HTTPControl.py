@@ -962,15 +962,32 @@ def CreateHTTPHandlerClass(master):
                     self.sendJSON(400, {"error": error_msg})
                     return
 
-                valid, missing = APIValidator.validate_required_fields(
-                    data, ["vin", "date", "startTime", "endTime"]
-                )
-                if not valid:
-                    self.sendJSON(
-                        400,
-                        {"error": f"Missing required fields: {', '.join(missing)}"},
+                schedules = data.get("schedules")
+                if schedules is None:
+                    valid, missing = APIValidator.validate_required_fields(
+                        data, ["vin", "date", "startTime", "endTime"]
                     )
-                    return
+                    if not valid:
+                        self.sendJSON(
+                            400,
+                            {"error": f"Missing required fields: {', '.join(missing)}"},
+                        )
+                        return
+                    schedules = [
+                        {
+                            "date": data["date"],
+                            "startTime": data["startTime"],
+                            "endTime": data["endTime"],
+                        }
+                    ]
+                else:
+                    valid, missing = APIValidator.validate_required_fields(data, ["vin"])
+                    if not valid:
+                        self.sendJSON(
+                            400,
+                            {"error": f"Missing required fields: {', '.join(missing)}"},
+                        )
+                        return
 
                 vehicle = master.getModuleByName("VehiclePriority")
                 if not vehicle:
@@ -978,12 +995,7 @@ def CreateHTTPHandlerClass(master):
                     return
 
                 try:
-                    result = vehicle.setManagedChargeSchedule(
-                        data["vin"],
-                        data["date"],
-                        data["startTime"],
-                        data["endTime"],
-                    )
+                    result = vehicle.setManagedChargeSchedules(data["vin"], schedules)
                 except ValueError as exc:
                     self.sendJSON(400, {"error": str(exc)})
                 except RuntimeError as exc:

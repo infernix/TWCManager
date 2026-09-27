@@ -268,15 +268,18 @@ def schedule_car():
         start, end = window.split("-")
         start_hour, start_minute = map(int, start.split(":"))
         end_hour, end_minute = map(int, end.split(":"))
+        requested_day = next(
+            day + timedelta(days=offset)
+            for offset in range(8)
+            if ((day + timedelta(days=offset)).weekday() + 1) % 7
+            == ("Sun", "Mon", "Tues", "Wed", "Thurs", "Fri", "Sat").index(days)
+        )
         record = vehicle_schedule(
-            day,
-            1730000000,
+            requested_day,
+            int(requested_id),
             start_hour * 60 + start_minute,
             end_hour * 60 + end_minute,
             enabled == "true",
-        )
-        record["daysOfWeek"] = 1 << (
-            ("Sun", "Mon", "Tues", "Wed", "Thurs", "Fri", "Sat").index(days)
         )
         record["latitude"] = latitude
         record["longitude"] = longitude
@@ -305,7 +308,7 @@ def test_managed_schedule_removes_extras_even_when_desired_schedule_exists(
     )
 
     assert vehicle == [vehicle_schedule(day, result["scheduleID"])]
-    assert result["removedSchedules"] == 2
+    assert result["removedSchedules"] == 1
     assert result["status"] == "updated"
 
 
@@ -321,6 +324,37 @@ def test_managed_schedule_replaces_previous_day_instead_of_accumulating(
 
     assert vehicle == [vehicle_schedule(day, result["scheduleID"], 120, 240)]
     assert result["removedSchedules"] == 1
+
+
+def test_managed_schedules_retain_today_and_tomorrow(schedule_car):
+    controller, ble, day, vehicle = schedule_car
+    tomorrow = day + timedelta(days=1)
+
+    result = controller.setManagedChargeSchedules(
+        "TESTVIN",
+        [
+            {"date": day.isoformat(), "startTime": "01:00", "endTime": "03:00"},
+            {
+                "date": tomorrow.isoformat(),
+                "startTime": "02:00",
+                "endTime": "04:00",
+            },
+        ],
+    )
+
+    assert len(vehicle) == 2
+    assert {schedule["daysOfWeek"] for schedule in vehicle} == {
+        1 << ((day.weekday() + 1) % 7),
+        1 << ((tomorrow.weekday() + 1) % 7),
+    }
+    assert [schedule["date"] for schedule in result["schedules"]] == [
+        day.isoformat(),
+        tomorrow.isoformat(),
+    ]
+    assert set(
+        controller.master.settings["Vehicles"]["TESTVIN"]["managedChargeSchedules"]
+    ) == {day.isoformat(), tomorrow.isoformat()}
+
 
 
 def test_managed_schedule_keeps_single_midnight_schedule_unchanged(schedule_car):

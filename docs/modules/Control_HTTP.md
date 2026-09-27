@@ -82,7 +82,7 @@ The following API endpoints exist:
 | [sendStopCommand](control_HTTP_API/sendStopCommand.md)   | POST | Sends the Stop command to all Slave TWCs     |
 | [setScheduledChargingSettings](control_HTTP_API/setScheduledChargingSettings.md)  | POST | Saves Scheduled Charging settings --> can be retrieved with getStatus |
 | getVehicleChargeSchedules | GET | Read vehicle charging schedules; requires `?vin=...` |
-| setVehicleChargeSchedule | POST | Reconcile a vehicle to exactly one enabled charging schedule |
+| setVehicleChargeSchedule | POST | Reconcile a vehicle to an authoritative set of enabled charging schedules |
 | clearVehicleChargeSchedule | POST | Remove all charging schedules from a vehicle |
 | setVehicleChargeScheduleMode | POST | Enable or disable TWCManager's charging-start guard |
 
@@ -91,11 +91,12 @@ The following API endpoints exist:
 These endpoints use `VehiclePriority` and an enrolled vehicle key. Under the default
 `prefer_ble` policy, TeslaBLE is tried first; Tesla Owner API is the fallback.
 `ble_only` and `api_only` also apply, including schedule reads because they wake the car.
-`setVehicleChargeSchedule`
-accepts `vin`, `date` (`YYYY-MM-DD`, within seven days), `startTime`, and `endTime`
-(`HH:MM` in the configured home timezone). It owns **all charging schedules** in the
-selected vehicle, including disabled, untracked, and other-location schedules.
-Preconditioning schedules are not changed.
+`setVehicleChargeSchedule` accepts either the legacy single-window fields `vin`, `date`
+(`YYYY-MM-DD`, within seven days), `startTime`, and `endTime`, or `vin` plus a
+non-empty `schedules` list whose entries contain those three window fields. At most one
+window per date is accepted. Times use `HH:MM` in the configured home timezone. The
+request owns **all charging schedules** in the selected vehicle, including disabled,
+untracked, and other-location schedules. Preconditioning schedules are not changed.
 An end time at or before the start time belongs to the following day. In particular,
 `00:00` to `00:00` represents a whole local day, not an empty window.
 
@@ -121,15 +122,14 @@ priced at or below **minimum + allowance**. This is an absolute allowance, not a
 percentage, so zero and negative tariffs work without a special pricing rule.
 Battery capacity, state of charge, and assumed charging power do not determine
 the window; each car's own charge limit stops charging when it is full.
-
-Today's earliest unexpired minimum-containing window takes precedence over
-tomorrow's, including when the minimum quarter itself has passed but its wider
-window is still open. Separated tied minima remain separate windows; expensive
-quarters are never bridged. Tomorrow's publication therefore does not replace
-an active window. Once today's eligible windows have ended, the planner uses
-tomorrow's window if available, otherwise it clears connected cars' schedules
-while keeping the start guard enabled. It never recalculates a higher minimum
-from only the expensive remaining quarters.
+When today still has an eligible window, the planner retains it and independently adds
+tomorrow's window once tomorrow's complete forecast is published. Both one-time dated
+windows are stored in the car, so tomorrow survives Home Assistant or TWCManager being
+offline at midnight. After today's eligible windows end, reconciliation removes the
+expired window and keeps tomorrow. Separated tied minima remain separate candidate
+runs; expensive quarters are never bridged. If today's tariff forecast is unavailable,
+the planner clears vehicle schedules so normal unscheduled charging can continue and
+raises a Home Assistant alert.
 
 Forecast publication, allowance changes, startup, enabling, and charger VIN events
 trigger planning, with quarter-hourly reconciliation for window rollover.
@@ -137,13 +137,13 @@ Missing, invalid, duplicated, or noncontiguous prices in today's forecast preven
 schedule changes rather than treating missing prices as free. Day completeness
 uses local-midnight timestamps, including 92- and 100-quarter daylight-saving days.
 
-An exact single enabled schedule is retained. Otherwise, existing charging schedules
-are removed and replaced with one enabled, one-time home charging window. Success
-requires vehicle readback confirming exactly that schedule. A read/write/confirmation
-failure retries the entire reconciliation through the next permitted backend, starting
-with a fresh vehicle read. If no backend confirms success, it returns HTTP 503; removal
-may already have occurred when a later command fails. Successful set/clear/read responses
-include `backend` (`TeslaBLE` or `TeslaAPI`).
+The exact authoritative set of enabled schedules is retained. Matching schedules are
+preserved, missing schedules are added, and schedules outside the desired set are
+removed. Success requires vehicle readback confirming exactly that set. A read/write/
+confirmation failure retries the entire reconciliation through the next permitted
+backend, starting with a fresh vehicle read. If no backend confirms success, it returns
+HTTP 503; removal may already have occurred when a later command fails. Successful
+set/clear/read responses include `backend` (`TeslaBLE` or `TeslaAPI`).
 
 `clearVehicleChargeSchedule` accepts only `vin` and confirms that no charging schedules
 remain. `setVehicleChargeScheduleMode` accepts `vin` and a boolean `enabled`; it changes

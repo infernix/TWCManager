@@ -32,6 +32,7 @@ class VehiclePriority:
             "stopCharging",
             "wakeVehicle",
             "setManagedChargeSchedule",
+            "setManagedChargeSchedules",
             "clearManagedChargeSchedule",
             "getManagedChargeScheduleState",
         ]
@@ -341,18 +342,11 @@ class VehiclePriority:
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError("Vehicle charge schedule has no valid ID") from exc
 
-    def setManagedChargeSchedule(self, vin, schedule_date, start_time, end_time):
+    def setManagedChargeSchedules(self, vin, schedules):
         vehicle_settings = self._getVehicleSettings(vin)
-        try:
-            schedule_day = datetime.strptime(str(schedule_date), "%Y-%m-%d").date()
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Date must use YYYY-MM-DD format") from exc
+        if not isinstance(schedules, list) or not schedules:
+            raise ValueError("schedules must be a non-empty list")
         today = datetime.now(self._scheduleTimezone()).date()
-        if schedule_day < today or schedule_day > today + timedelta(days=7):
-            raise ValueError("Schedule date must be within the next seven days")
-        start_time = self._normalizeScheduleTime(start_time)
-        end_time = self._normalizeScheduleTime(end_time)
-        # Equal clocks represent a full day, matching the overnight start guard.
         try:
             latitude = float(self.master.settings["homeLat"])
             longitude = float(self.master.settings["homeLon"])
@@ -360,96 +354,168 @@ class VehiclePriority:
             raise ValueError("TWCManager home location is not configured") from exc
         if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
             raise ValueError("TWCManager home location is invalid")
-        start_hour, start_minute = map(int, start_time.split(":"))
-        end_hour, end_minute = map(int, end_time.split(":"))
-        desired = {
-            "id": int(time.time()),
-            "daysOfWeek": 1 << ((schedule_day.weekday() + 1) % 7),
-            "startEnabled": True,
-            "startTime": start_hour * 60 + start_minute,
-            "endEnabled": True,
-            "endTime": end_hour * 60 + end_minute,
-            "oneTime": True,
-            "enabled": True,
-            "latitude": latitude,
-            "longitude": longitude,
-        }
-        removed_ids = []
+
+        desired = []
+        dates = set()
+        for index, schedule in enumerate(schedules):
+            if not isinstance(schedule, dict):
+                raise ValueError("Each schedule must be an object")
+            try:
+                schedule_day = datetime.strptime(
+                    str(schedule["date"]), "%Y-%m-%d"
+                ).date()
+                start_time = self._normalizeScheduleTime(schedule["startTime"])
+                end_time = self._normalizeScheduleTime(schedule["endTime"])
+            except KeyError as exc:
+                raise ValueError(f"Missing schedule field: {exc.args[0]}") from exc
+            if schedule_day < today or schedule_day > today + timedelta(days=7):
+                raise ValueError("Schedule date must be within the next seven days")
+            if schedule_day in dates:
+                raise ValueError("Only one schedule per date is allowed")
+            dates.add(schedule_day)
+            start_hour, start_minute = map(int, start_time.split(":"))
+            end_hour, end_minute = map(int, end_time.split(":"))
+            desired.append(
+                {
+                    "date": schedule_day,
+                    "startTime": start_time,
+                    "endTime": end_time,
+                    "vehicle": {
+                        "id": int(time.time()) + index,
+                        "daysOfWeek": 1 << ((schedule_day.weekday() + 1) % 7),
+                        "startEnabled": True,
+                        "startTime": start_hour * 60 + start_minute,
+                        "endEnabled": True,
+                        "endTime": end_hour * 60 + end_minute,
+                        "oneTime": True,
+                        "enabled": True,
+                        "latitude": latitude,
+                        "longitude": longitude,
+                    },
+                }
+            )
+
         context = self._scheduleDiagnostics(
-            vin, "set", schedule_day.isoformat(), start_time, end_time
+            vin,
+            "set",
+            ",".join(day.isoformat() for day in sorted(dates)),
+            desired[0]["startTime"] if len(desired) == 1 else None,
+            desired[0]["endTime"] if len(desired) == 1 else None,
         )
 
-        def matches(schedules):
-            return len(schedules) == 1 and self._chargeScheduleMatches(
-                schedules[0], schedule_day, start_time, end_time, latitude, longitude
-            )
+        def match_desired(current):
+            matches = {}
+            used = set()
+            for item in desired:
+                for position, schedule in enumerate(current):
+                    if position in used:
+                        continue
+                    if self._chargeScheduleMatches(
+                        schedule,
+                        item["date"],
+                        item["startTime"],
+                        item["endTime"],
+                        latitude,
+                        longitude,
+                    ):
+                        matches[item["date"].isoformat()] = (position, schedule)
+                        used.add(position)
+                        break
+            return matches, used
 
         def reconcile(backend):
             _, current = self._readChargeSchedules(backend, vin, context)
             self._logSchedule(context, "validate_schedule_ids")
-            schedule_ids = self._scheduleIDs(current)
-            unchanged = matches(current)
-            if unchanged:
-                schedule_id = schedule_ids[0]
-            else:
-                for old_id in schedule_ids:
-                    self._scheduleConnection(vin, context)
-                    self._logSchedule(context, "remove")
-                    if not backend.removeChargeSchedule(vin, old_id):
-                        self._logSchedule(
-                            context, "remove", "failed", "remove_not_acknowledged"
-                        )
-                        raise RuntimeError(
-                            f"Vehicle did not remove charge schedule {old_id}"
-                        )
-                    removed_ids.append(old_id)
+            self._scheduleIDs(current)
+            matched, used = match_desired(current)
+            removed_ids = []
+            for position, schedule in enumerate(current):
+                if position in used:
+                    continue
+                schedule_id = int(schedule["id"])
+                self._scheduleConnection(vin, context)
+                self._logSchedule(context, "remove")
+                if not backend.removeChargeSchedule(vin, schedule_id):
+                    self._logSchedule(
+                        context, "remove", "failed", "remove_not_acknowledged"
+                    )
+                    raise RuntimeError(
+                        f"Vehicle did not remove charge schedule {schedule_id}"
+                    )
+                removed_ids.append(schedule_id)
+
+            added_ids = []
+            for item in desired:
+                date_key = item["date"].isoformat()
+                if date_key in matched:
+                    continue
                 self._scheduleConnection(vin, context)
                 self._logSchedule(context, "add")
-                schedule_id = backend.addChargeSchedule(vin, desired)
+                schedule_id = backend.addChargeSchedule(vin, item["vehicle"])
                 if not schedule_id:
                     self._logSchedule(context, "add", "failed", "add_not_acknowledged")
                     raise RuntimeError("Vehicle did not accept charge schedule command")
-                _, confirmed = self._readChargeSchedules(
-                    backend, vin, context, "confirm_exactly_one_enabled_schedule"
+                added_ids.append(schedule_id)
+
+            _, confirmed = self._readChargeSchedules(
+                backend, vin, context, "confirm_authoritative_schedules"
+            )
+            confirmed_matches, confirmed_used = match_desired(confirmed)
+            if len(confirmed_matches) != len(desired) or len(confirmed_used) != len(
+                confirmed
+            ):
+                self._logSchedule(
+                    context, "confirm", "failed", "schedule_readback_mismatch"
                 )
-                if not matches(confirmed) or str(confirmed[0].get("id")) != str(
-                    schedule_id
-                ):
-                    self._logSchedule(
-                        context, "confirm", "failed", "schedule_readback_mismatch"
-                    )
-                    raise RuntimeError(
-                        "Vehicle did not confirm exactly one enabled cheap-hours schedule"
-                    )
-            self._logSchedule(context, "confirm", "confirmed")
-            vehicle_settings["managedChargeSchedules"] = {
-                schedule_day.isoformat(): {
+                raise RuntimeError(
+                    "Vehicle did not confirm the authoritative charge schedules"
+                )
+
+            managed = {}
+            for item in desired:
+                date_key = item["date"].isoformat()
+                schedule_id = int(confirmed_matches[date_key][1]["id"])
+                managed[date_key] = {
                     "id": schedule_id,
-                    "date": schedule_day.isoformat(),
-                    "startTime": start_time,
-                    "endTime": end_time,
+                    "date": date_key,
+                    "startTime": item["startTime"],
+                    "endTime": item["endTime"],
                 }
-            }
+            self._logSchedule(context, "confirm", "confirmed")
+            vehicle_settings["managedChargeSchedules"] = managed
             self.master.queue_background_task({"cmd": "saveSettings"})
             return {
                 "vin": vin,
-                "date": schedule_day.isoformat(),
-                "scheduleID": schedule_id,
+                "schedules": list(managed.values()),
                 "removedSchedules": len(removed_ids),
-                "status": "unchanged" if unchanged and not removed_ids else "updated",
+                "status": "unchanged" if not removed_ids and not added_ids else "updated",
             }
 
         self._logSchedule(context, "lock", "waiting")
         with self._schedule_lock:
             self._logSchedule(context, "lock", "acquired")
             self._scheduleConnection(vin, context)
-            # Failed or unconfirmed writes must not permit an unscheduled start.
             vehicle_settings["managedChargeSchedulingEnabled"] = True
             vehicle_settings["managedChargeSchedules"] = {}
             self.master.queue_background_task({"cmd": "saveSettings"})
             return self._scheduleOperation(
-                vin, "setManagedChargeSchedule", reconcile, context
+                vin, "setManagedChargeSchedules", reconcile, context
             )
+
+    def setManagedChargeSchedule(self, vin, schedule_date, start_time, end_time):
+        result = self.setManagedChargeSchedules(
+            vin,
+            [
+                {
+                    "date": schedule_date,
+                    "startTime": start_time,
+                    "endTime": end_time,
+                }
+            ],
+        )
+        result["date"] = result["schedules"][0]["date"]
+        result["scheduleID"] = result["schedules"][0]["id"]
+        return result
 
     def clearManagedChargeSchedule(self, vin):
         vehicle_settings = self._getVehicleSettings(vin)
