@@ -11,6 +11,7 @@ from TWCManager.EVSEInstance.Gen2TWC import Gen2TWC
 def slave():
     master = Mock()
     master.getModuleByName.return_value = None
+    master.settings = {}
     config = {
         "config": {
             "wiringMaxAmpsPerTWC": 32,
@@ -21,6 +22,8 @@ def slave():
     }
     twc = Gen2TWC(bytearray(b"AB"), 32, config, master)
     twc.timeLastRx = 100
+    twc.chargingHeartbeatMonotonic = 100
+    master.getSlaveTWCs.return_value = [twc]
     return twc
 
 
@@ -62,14 +65,14 @@ def test_complete_measured_phases_are_preserved(slave):
     assert slave._evseTargetAmps == 10
 
 
-@pytest.mark.parametrize("state", [0x00, 0x02])
-def test_empty_or_error_connector_ignores_capacity_and_cached_identity(slave, state):
+def test_error_connector_ignores_capacity_and_cached_identity(slave):
+    state = 0x02
     slave.reportedState = state
     slave.reportedAmpsMax = 32
     slave.reportedAmpsActual = 0
     slave.currentVIN = "STALE_CURRENT_VIN"
     slave.lastVIN = "HISTORICAL_VIN"
-    with patch("TWCManager.EVSEInstance.Gen2TWC.time.time", return_value=101):
+    with patch("time.monotonic", return_value=101):
         assert not slave.wantsToCharge
 
 
@@ -78,17 +81,17 @@ def test_attached_idle_vehicle_is_eligible_before_vin_arrives(slave):
     slave.reportedAmpsMax = 0
     slave.reportedAmpsActual = 0
     slave.currentVIN = ""
-    with patch("TWCManager.EVSEInstance.Gen2TWC.time.time", return_value=101):
+    with patch("time.monotonic", return_value=101):
         assert slave.wantsToCharge
 
 
 def test_current_draw_proves_presence_even_with_idle_state(slave):
     slave.reportedState = 0x00
     slave.reportedAmpsActual = 1
-    with patch("TWCManager.EVSEInstance.Gen2TWC.time.time", return_value=101):
+    with patch("time.monotonic", return_value=101):
         assert slave.wantsToCharge
         slave.reportedAmpsActual = 0.99
-        assert not slave.wantsToCharge
+        assert slave.wantsToCharge  # Falls back to bounded discovery.
 
 
 @pytest.mark.parametrize(
@@ -96,12 +99,12 @@ def test_current_draw_proves_presence_even_with_idle_state(slave):
 )
 def test_presence_requires_fresh_heartbeat(slave, age, eligible):
     slave.reportedState = 0x01
-    with patch("TWCManager.EVSEInstance.Gen2TWC.time.time", return_value=100 + age):
+    with patch("time.monotonic", return_value=100 + age):
         assert slave.wantsToCharge is eligible
 
 
 def test_presence_uses_configured_slave_timeout(slave):
     slave.config["interfaces"]["RS485"]["slaveTimeout"] = 5
     slave.reportedState = 0x01
-    with patch("TWCManager.EVSEInstance.Gen2TWC.time.time", return_value=105):
+    with patch("time.monotonic", return_value=105):
         assert not slave.wantsToCharge

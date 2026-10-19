@@ -647,3 +647,216 @@ class TestCommandPolicy:
         assert priority.startCharging("VIN123") is True
         assert not ble.startCharging.called
         assert api.startCharging.called
+
+
+@pytest.fixture
+def charging_supervisor(monkeypatch):
+    from datetime import datetime
+    from TWCManager.Vehicle.VehiclePriority import VehiclePriority
+    from TWCManager.TWCSlave import TWCSlave
+
+    master = Mock()
+    master.config = {"config": {"minAmpsPerTWC": 6, "wiringMaxAmpsAllTWCs": 16}}
+    master.settings = {"Vehicles": {"VIN": {
+        "managedChargeSchedulingEnabled": True,
+        "managedChargeSchedules": {"2026-10-15": {
+            "date": "2026-10-15", "startTime": "23:00", "endTime": "02:00"}}}}}
+    master.lastSaveFailed = 0
+    master.isVehicleStopPending.return_value = False
+    master.isShuttingDown.return_value = False
+    master.getMaxAmpsToDivideAmongSlaves.return_value = 16
+    master.stats = {"moduleSuccess": {}, "moduleFailures": {}}
+    twc = TWCSlave(bytearray(b"AB"), 16, master.config, master)
+    twc.currentVIN = "VIN"
+    twc.vehicleIdentityVerified = True
+    twc.reportedState = 3
+    twc.reportedAmpsActual = 0
+    twc.reportedAmpsMax = twc.lastAmpsOffered = 6
+    twc.wiringMaxAmps = 16
+    twc.minAmpsTWCSupports = 6
+    master.getTWCbyVIN.return_value = twc
+    master.getSlaveTWCs.return_value = [twc]
+    controller = VehiclePriority(master)
+    backend = Mock()
+    backend.car_api_charge.return_value = True
+    master.getModuleByPriority.side_effect = lambda kind, ceiling: (
+        ("TeslaBLE", backend, 10) if ceiling == 100 else (None, None, 0))
+    master.getModuleByName.side_effect = lambda name: controller if name == "VehiclePriority" else None
+    real_window = controller._activeManagedWindow
+    monkeypatch.setattr(controller, "_activeManagedWindow",
+                        lambda vin, now=None, schedules_key="managedChargeSchedules": real_window(
+                            vin, now or datetime(2026, 10, 16, 1), schedules_key))
+    clock = {"mono": 100.0, "wall": 1000.0}
+    monkeypatch.setattr("time.monotonic", lambda: clock["mono"])
+    monkeypatch.setattr("time.time", lambda: clock["wall"])
+    twc.timeLastRx = clock["wall"]
+    twc._record_charging_measurement()
+    return controller, master, twc, backend, clock
+
+
+def supervisor_request(controller, **kwargs):
+    return controller.checkVehicleCharging("VIN", soc=40, chargeLimit=80, telemetryAge=0, **kwargs)
+
+
+def test_supervision_is_explicit_persistent_and_releaseable(charging_supervisor):
+    controller, master, twc, backend, clock = charging_supervisor
+    assert supervisor_request(controller)["status"] == "idle"
+    assert not controller.managedScheduleBlocksStart("VIN")
+    supervisor_request(controller, supervise=True)
+    assert controller.managedScheduleBlocksStart("VIN")
+    from TWCManager.Vehicle.VehiclePriority import VehiclePriority
+    restarted = VehiclePriority(master)
+    assert restarted.managedScheduleBlocksStart("VIN", __import__("datetime").datetime(2026, 10, 16, 1))
+    assert supervisor_request(controller, action="recover")["status"] == "recovering"
+    assert controller.managedScheduleBlocksStart("VIN")
+    supervisor_request(controller, action="release")
+    assert not controller.managedScheduleBlocksStart("VIN")
+
+
+def test_pause_survives_same_date_replan_but_not_next_date(charging_supervisor):
+    controller, master, twc, backend, clock = charging_supervisor
+    supervisor_request(controller, action="pause", supervise=True)
+    schedule = master.settings["Vehicles"]["VIN"]["managedChargeSchedules"]["2026-10-15"]
+    schedule["startTime"] = "22:30"
+    assert supervisor_request(controller, action="recover")["status"] == "paused"
+    backend.car_api_charge.assert_not_called()
+    supervisor_request(controller, action="resume")
+    assert supervisor_request(controller, action="recover")["status"] == "recovering"
+
+
+@pytest.mark.parametrize("guard, expected", [
+    ("identity", "unverified"), ("heartbeat", "unverified"),
+    ("unverified_identity", "unverified"),
+    ("allocation", "waiting_for_power"), ("pending_stop", "waiting_for_power"),
+    ("headroom", "waiting_for_power"), ("telemetry", "unverified"),
+    ("target", "target_reached"),
+])
+def test_recovery_safety_guards(charging_supervisor, guard, expected):
+    controller, master, twc, backend, clock = charging_supervisor
+    supervisor_request(controller, supervise=True)
+    if guard == "identity":
+        twc.currentVIN = "OTHER"
+    elif guard == "unverified_identity":
+        twc.vehicleIdentityVerified = False
+    elif guard == "heartbeat":
+        clock["mono"] += 27
+    elif guard == "allocation":
+        twc.lastAmpsOffered = 0
+    elif guard == "pending_stop":
+        master.isVehicleStopPending.return_value = True
+    elif guard == "headroom":
+        master.getMaxAmpsToDivideAmongSlaves.return_value = 0
+    response = controller.checkVehicleCharging("VIN", action="recover", soc=80 if guard == "target" else 40,
+                                              chargeLimit=80, telemetryAge=901 if guard == "telemetry" else 0)
+    assert response["status"] == expected
+    backend.car_api_charge.assert_not_called()
+
+
+def test_ack_is_not_charging_and_samples_must_be_fresh_continuous(charging_supervisor):
+    controller, master, twc, backend, clock = charging_supervisor
+    supervisor_request(controller, supervise=True)
+    assert supervisor_request(controller, action="recover")["status"] == "recovering"
+    assert supervisor_request(controller)["status"] == "idle"
+    twc.reportedAmpsActual = 6
+    twc._record_charging_measurement()
+    for seconds in (10, 20, 30):
+        clock["mono"] = 100 + seconds
+        twc._record_charging_measurement()
+    assert supervisor_request(controller)["status"] == "charging"
+    clock["mono"] += 27
+    assert supervisor_request(controller)["status"] == "unverified"
+    twc._record_charging_measurement()
+    assert supervisor_request(controller)["status"] == "verifying"
+
+
+def test_recovery_rechecks_allocation_after_backend_wake(charging_supervisor):
+    from TWCManager.Vehicle.TeslaBLE import TeslaBLE
+    controller, master, twc, backend, clock = charging_supervisor
+    ble = TeslaBLE.__new__(TeslaBLE)
+    ble.master = master
+    ble.wakeVehicle = Mock(side_effect=lambda vin: master.getMaxAmpsToDivideAmongSlaves.configure_mock(return_value=0))
+    ble.sendCommand = Mock()
+    backend.car_api_charge.side_effect = lambda task: ble.startCharging(task["vin"])
+    supervisor_request(controller, supervise=True)
+    assert supervisor_request(controller, action="recover")["status"] == "failed"
+    ble.sendCommand.assert_not_called()
+
+
+def test_failed_persistence_cannot_dispatch(charging_supervisor):
+    controller, master, twc, backend, clock = charging_supervisor
+    master.lastSaveFailed = 1
+    with pytest.raises(RuntimeError):
+        supervisor_request(controller, action="recover", supervise=True)
+    backend.car_api_charge.assert_not_called()
+
+
+def test_concurrent_settings_saves_keep_valid_supervisor_state(tmp_path):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from TWCManager.TWCMaster import TWCMaster
+
+    master = TWCMaster.__new__(TWCMaster)
+    master.config = {"config": {"settingsPath": str(tmp_path)}}
+    master.settings = {"Vehicles": {"VIN": {"chargingSupervisor": {
+        "enabled": True, "pausedDate": "2026-10-15"}}}}
+    api = Mock()
+    api.getCarApiBearerToken.return_value = ""
+    api.getCarApiRefreshToken.return_value = ""
+    api.getCarApiTokenExpireTime.return_value = 0
+    master.getModuleByName = Mock(return_value=api)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        list(executor.map(lambda _: master.saveSettings(), range(12)))
+    assert master.lastSaveFailed == 0
+    persisted = json.loads((tmp_path / "settings.json").read_text())
+    assert persisted["Vehicles"]["VIN"]["chargingSupervisor"] == {
+        "enabled": True, "pausedDate": "2026-10-15"}
+
+
+def test_supervised_recovery_ignores_stale_ble_start_suppression(charging_supervisor):
+    from TWCManager.Vehicle.TeslaBLE import TeslaBLE
+    controller, master, twc, backend, clock = charging_supervisor
+    ble = TeslaBLE.__new__(TeslaBLE)
+    ble.master = master
+    ble._stopAskingToStartCharging = {"VIN": True}
+    ble.startCharging = Mock(return_value=True)
+    backend.car_api_charge.side_effect = ble.car_api_charge
+    supervisor_request(controller, supervise=True)
+    assert supervisor_request(controller, action="recover")["status"] == "recovering"
+    ble.startCharging.assert_called_once_with("VIN")
+    ble.startCharging.reset_mock()
+    supervisor_request(controller, action="pause")
+    assert supervisor_request(controller, action="recover")["status"] == "paused"
+    ble.startCharging.assert_not_called()
+
+
+@pytest.mark.parametrize("history", [False, True])
+def test_unconfirmed_schedule_reports_intended_window_without_recovery(charging_supervisor, history):
+    controller, master, twc, backend, clock = charging_supervisor
+    settings = master.settings["Vehicles"]["VIN"]
+    settings["desiredChargeSchedules"] = {"2026-10-15": {
+        "date": "2026-10-15", "startTime": "23:30", "endTime": "02:30"}}
+    settings["managedChargeSchedulesUnconfirmed"] = True
+    if not history:
+        settings["managedChargeSchedules"] = {}
+
+    snapshot = supervisor_request(controller, action="recover", supervise=True)
+
+    assert snapshot["status"] == "schedule_unconfirmed"
+    assert snapshot["window"] == "2026-10-15T23:30/02:30"
+    assert (snapshot["date"], snapshot["start"], snapshot["end"]) == (
+        "2026-10-15", "23:30", "02:30")
+    master.config["config"]["respectVehicleSchedule"] = False
+    assert controller.managedScheduleBlocksStart("VIN")
+    backend.car_api_charge.assert_not_called()
+
+
+def test_missing_confirmation_is_not_outside_window(charging_supervisor):
+    controller, master, twc, backend, clock = charging_supervisor
+    settings = master.settings["Vehicles"]["VIN"]
+    settings["desiredChargeSchedules"] = settings.pop("managedChargeSchedules")
+    assert supervisor_request(controller)["status"] == "schedule_unconfirmed"
+    settings["desiredChargeSchedules"]["2026-10-15"]["endTime"] = "00:30"
+    snapshot = supervisor_request(controller)
+    assert snapshot["status"] == "outside_window"
+    assert snapshot["window"] is None
+    backend.car_api_charge.assert_not_called()

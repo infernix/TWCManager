@@ -1450,7 +1450,8 @@ while True:
                         vinPart = 1
                     if vinPart == b"\xf1":
                         vinPart = 2
-                    slaveTWC.VINData[vinPart] = data.decode("utf-8").rstrip("\x00")
+                    if not slaveTWC._accept_vehicle_vin_part(vinPart, data):
+                        continue
                     if vinPart < 2:
                         vinPart += 1
                         master.queue_background_task(
@@ -1550,19 +1551,18 @@ while True:
                             # querying; there is no VIN to retrieve.
                             slaveTWC.lastVINQuery = 0
                             slaveTWC.vinQueryAttempt = 0
+                            slaveTWC._clear_current_vehicle_identity()
                         elif vinValid:
-                            # Record Vehicle VIN
-                            slaveTWC.currentVIN = potentialVIN
+                            identityChanged = slaveTWC.currentVIN != potentialVIN
+                            # Only a complete fresh connector response restores
+                            # authority to target the displayed vehicle identity.
+                            if not slaveTWC._confirm_current_vehicle_identity(potentialVIN):
+                                continue
 
-                            # Clear VIN retry timer
-                            slaveTWC.lastVINQuery = 0
-                            slaveTWC.vinQueryAttempt = 0
-
-                            # Record this vehicle being connected
-                            master.recordVehicleVIN(slaveTWC)
-
-                            # Send VIN data to Status modules
-                            master.updateVINStatus()
+                            # Revalidating the same retained VIN is not a new session.
+                            if identityChanged:
+                                master.recordVehicleVIN(slaveTWC)
+                                master.updateVINStatus()
 
                             # Establish if this VIN should be able to charge
                             # If not, send stop command
@@ -1577,6 +1577,8 @@ while True:
                         else:
                             # Unfortunately the VIN was not received correctly.
                             # Re-request VIN
+                            slaveTWC.VINData = ["", "", ""]
+                            slaveTWC.expectedVINPart = 0
                             master.queue_background_task(
                                 {
                                     "cmd": "getVehicleVIN",

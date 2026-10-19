@@ -5,7 +5,7 @@ import threading
 import time
 from zoneinfo import ZoneInfo
 
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 import pytest
 
 from TWCManager.Vehicle.TeslaBLE import TeslaBLE
@@ -356,6 +356,116 @@ def test_managed_schedules_retain_today_and_tomorrow(schedule_car):
     ) == {day.isoformat(), tomorrow.isoformat()}
 
 
+def test_active_confirmed_window_survives_noon_replan_and_explicit_clear(schedule_car):
+    controller, ble, day, vehicle = schedule_car
+    settings = controller.master.settings["Vehicles"]["TESTVIN"]
+    settings["managedChargeSchedules"][day.isoformat()].update(
+        startTime="11:45", endTime="14:30"
+    )
+    vehicle.append(vehicle_schedule(day, 1720000000, 705, 870))
+    clock = datetime.combine(day, datetime.min.time()).replace(hour=12)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.replace(tzinfo=tz)
+
+    tomorrow = day + timedelta(days=1)
+    settings["managedChargeSchedules"][tomorrow.isoformat()] = {
+        "id": 1710000000, "date": tomorrow.isoformat(),
+        "startTime": "01:00", "endTime": "03:00",
+    }
+    vehicle.append(vehicle_schedule(tomorrow, 1710000000))
+    requested = [
+        {"date": day.isoformat(), "startTime": "12:15", "endTime": "14:30"},
+        {"date": tomorrow.isoformat(), "startTime": "02:00", "endTime": "04:00"},
+    ]
+    with patch("TWCManager.Vehicle.VehiclePriority.datetime", Clock):
+        result = controller.setManagedChargeSchedules("TESTVIN", requested)
+
+    active = next(s for s in result["schedules"] if s["date"] == day.isoformat())
+    assert active == {
+        "id": 1720000000, "date": day.isoformat(),
+        "startTime": "11:45", "endTime": "14:30",
+    }
+    assert vehicle_schedule(day, 1720000000, 705, 870) in vehicle
+    assert settings["desiredChargeSchedules"][day.isoformat()]["startTime"] == "12:15"
+
+    assert next(s for s in vehicle if s["daysOfWeek"] == 1 << ((tomorrow.weekday() + 1) % 7))["startTime"] == 120
+    # At the exact end the former active window is no longer protected.
+    clock = clock.replace(hour=14, minute=30)
+    with patch("TWCManager.Vehicle.VehiclePriority.datetime", Clock):
+        result = controller.setManagedChargeSchedule(
+            "TESTVIN", day.isoformat(), "15:00", "17:00"
+        )
+    assert vehicle == [vehicle_schedule(day, result["scheduleID"], 900, 1020)]
+
+    # Explicit clearing bypasses pinning even while the replacement is active.
+    clock = clock.replace(hour=15)
+    with patch("TWCManager.Vehicle.VehiclePriority.datetime", Clock):
+        controller.clearManagedChargeSchedule("TESTVIN")
+    assert vehicle == []
+
+
+@pytest.mark.parametrize("missing_authority", ["intent_only", "id_changed", "time_changed", "disabled_mode", "yesterday"])
+def test_active_pin_requires_this_vins_enabled_confirmed_today_window(
+    schedule_car, missing_authority
+):
+    controller, ble, day, vehicle = schedule_car
+    settings = controller.master.settings["Vehicles"]["TESTVIN"]
+    saved = {"id": 1720000000, "date": day.isoformat(), "startTime": "11:45", "endTime": "14:30"}
+    settings["managedChargeSchedules"] = {day.isoformat(): saved}
+    settings["desiredChargeSchedules"] = {day.isoformat(): dict(saved)}
+    vehicle.append(vehicle_schedule(day, 1720000000, 705, 870))
+    if missing_authority == "intent_only":
+        settings["managedChargeSchedules"] = {}
+    elif missing_authority == "id_changed":
+        vehicle[0]["id"] = "1720000001"
+    elif missing_authority == "time_changed":
+        vehicle[0]["startTime"] = 690
+    elif missing_authority == "disabled_mode":
+        settings["managedChargeSchedulingEnabled"] = False
+    else:
+        yesterday = (day - timedelta(days=1)).isoformat()
+        saved["date"] = yesterday
+        settings["managedChargeSchedules"] = {yesterday: saved}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.combine(day, datetime.min.time(), tzinfo=tz).replace(hour=12)
+
+    with patch("TWCManager.Vehicle.VehiclePriority.datetime", Clock):
+        result = controller.setManagedChargeSchedule(
+            "TESTVIN", day.isoformat(), "12:15", "14:30"
+        )
+    assert vehicle == [vehicle_schedule(day, result["scheduleID"], 735, 870)]
+
+
+def test_active_pin_reconfirms_uncertain_write_without_shifting_window(schedule_car):
+    controller, ble, day, vehicle = schedule_car
+    settings = controller.master.settings["Vehicles"]["TESTVIN"]
+    settings["managedChargeSchedules"][day.isoformat()].update(startTime="11:45", endTime="14:30")
+    settings["managedChargeSchedulesUnconfirmed"] = True
+    vehicle.append(vehicle_schedule(day, 1720000000, 705, 870))
+    zone = ZoneInfo("Europe/Amsterdam")
+    controller.master.settings["managedChargeScheduleTimezone"] = zone.key
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.combine(day, datetime.min.time(), tzinfo=zone).replace(hour=12).astimezone(tz)
+
+    with patch("TWCManager.Vehicle.VehiclePriority.datetime", Clock):
+        result = controller.setManagedChargeSchedule(
+            "TESTVIN", day.isoformat(), "12:15", "14:30"
+        )
+    assert result["status"] == "unchanged"
+    assert vehicle == [vehicle_schedule(day, 1720000000, 705, 870)]
+    assert settings["managedChargeSchedulesUnconfirmed"] is False
+    ble.sendCommand.assert_not_called()
+
+
 
 def test_managed_schedule_keeps_single_midnight_schedule_unchanged(schedule_car):
     controller, ble, day, vehicle = schedule_car
@@ -699,3 +809,74 @@ def test_disconnect_after_removal_prevents_schedule_add(schedule_car):
     assert vehicle == []
     api.getChargeSchedules.assert_not_called()
     assert controller.managedScheduleBlocksStart("TESTVIN")
+
+
+@pytest.mark.parametrize("operation", ["set", "clear"])
+@pytest.mark.parametrize("failure", ["connection", "read", "write", "readback"])
+def test_failed_schedule_reconciliation_preserves_confirmation(schedule_car, operation, failure):
+    controller, ble, day, vehicle = schedule_car
+    settings = controller.master.settings["Vehicles"]["TESTVIN"]
+    previous = {key: dict(value) for key, value in settings["managedChargeSchedules"].items()}
+    settings["desiredChargeSchedules"] = {key: dict(value) for key, value in previous.items()}
+    old_desired = settings["desiredChargeSchedules"].copy()
+    vehicle.append(vehicle_schedule(day, 1720000000))
+    if failure == "connection":
+        controller.master.getTWCbyVIN.return_value = None
+    elif failure == "read":
+        ble.getChargeSchedules = Mock(return_value=None)
+    elif failure == "write":
+        ble.removeChargeSchedule = Mock(return_value=False)
+    else:
+        read = ble.getChargeSchedules
+        calls = []
+
+        def fail_readback(vin):
+            calls.append(vin)
+            return read(vin) if len(calls) == 1 else None
+
+        ble.getChargeSchedules = Mock(side_effect=fail_readback)
+
+    with pytest.raises(RuntimeError):
+        if operation == "set":
+            controller.setManagedChargeSchedule("TESTVIN", day.isoformat(), "02:00", "04:00")
+        else:
+            controller.clearManagedChargeSchedule("TESTVIN")
+
+    assert settings["managedChargeSchedules"] == previous
+    if operation == "set":
+        assert settings["desiredChargeSchedules"][day.isoformat()]["startTime"] == "02:00"
+    else:
+        assert settings["desiredChargeSchedules"] == old_desired
+    uncertain = failure in ("write", "readback")
+    assert settings.get("managedChargeSchedulesUnconfirmed", False) is uncertain
+    active = datetime.combine(day, datetime.min.time()) + timedelta(hours=1, minutes=30)
+    assert controller.managedScheduleBlocksStart("TESTVIN", active) is uncertain
+
+
+def test_authoritative_confirmation_and_clear_resolve_uncertainty(schedule_car):
+    controller, ble, day, vehicle = schedule_car
+    settings = controller.master.settings["Vehicles"]["TESTVIN"]
+    settings["managedChargeSchedulesUnconfirmed"] = True
+
+    controller.setManagedChargeSchedule("TESTVIN", day.isoformat(), "01:00", "03:00")
+
+    active = datetime.combine(day, datetime.min.time()) + timedelta(hours=2)
+    assert not controller.managedScheduleBlocksStart("TESTVIN", active)
+    assert settings["managedChargeSchedulesUnconfirmed"] is False
+    assert settings["managedChargeSchedules"][day.isoformat()]["id"] == int(vehicle[0]["id"])
+    controller.clearManagedChargeSchedule("TESTVIN")
+    assert vehicle == []
+    assert settings["managedChargeSchedules"] == {}
+    assert settings["desiredChargeSchedules"] == {}
+    assert settings["managedChargeSchedulesUnconfirmed"] is False
+    assert controller.managedScheduleBlocksStart("TESTVIN", active)
+
+
+def test_invalid_schedule_does_not_replace_saved_intent(schedule_car):
+    controller, ble, day, vehicle = schedule_car
+    settings = controller.master.settings["Vehicles"]["TESTVIN"]
+    settings["desiredChargeSchedules"] = {"existing": {"date": "kept"}}
+    with pytest.raises(ValueError):
+        controller.setManagedChargeSchedule("TESTVIN", day.isoformat(), "invalid", "03:00")
+    assert settings["desiredChargeSchedules"] == {"existing": {"date": "kept"}}
+    ble.wakeVehicle.assert_not_called()

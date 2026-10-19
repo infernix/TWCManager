@@ -25,6 +25,7 @@ class TWCMaster:
     backgroundTasksCmds = {}
     backgroundTasksActive = {}
     backgroundTasksLock = threading.Lock()
+    settingsSaveLock = threading.Lock()
     backgroundTasksDelayed = []
     urgentStopQueue = queue.Queue()
     urgentStopTasks = {}
@@ -659,6 +660,16 @@ class TWCMaster:
         if any(c["name"] == "Gen2TWCs" for c in controllers):
             evses = [e for e in evses if e.isLocal]
         wants_power = [e for e in evses if e.wantsToCharge and not e.isReadOnly]
+        # Unknown Gen2 connectors receive only leftover minimum capacity, never
+        # a fair-share slice ahead of a physically known-present car.
+        discovery = []
+        for evse in wants_power:
+            views = getattr(evse, "evses", None)
+            local = [e for e in views if isinstance(e, TWCSlave)] if isinstance(views, list) else (
+                [evse] if isinstance(evse, TWCSlave) else []
+            )
+            if local and not any(e._vehicle_present_for_api_control() for e in local):
+                discovery.append(evse)
 
         if not wants_power:
             for evse in evses:
@@ -685,10 +696,15 @@ class TWCMaster:
         # Fair-share distribution — sort ascending by maxPower so the most
         # constrained EVSEs are served first, reducing wasted capacity.
         remaining_watts = available_watts
-        pending = sorted(wants_power, key=lambda e: e.maxPower)
+        pending = sorted(
+            (e for e in wants_power if e not in discovery), key=lambda e: e.maxPower
+        ) + discovery
 
         for index, evse in enumerate(pending):
-            fair_share = remaining_watts / (len(pending) - index)
+            if evse in discovery:
+                fair_share = min(remaining_watts, evse.minPower)
+            else:
+                fair_share = remaining_watts / (len(pending) - len(discovery) - index)
 
             # Constrain by EVSE capacity
             offer = min(fair_share, evse.maxPower)
@@ -697,7 +713,14 @@ class TWCMaster:
             for ctrl_name in evse.controllers:
                 count = controller_counts.get(ctrl_name, 0)
                 if count > 0 and ctrl_name in controller_budgets:
-                    offer = min(offer, controller_budgets[ctrl_name] / count)
+                    if evse in discovery:
+                        offer = min(offer, controller_budgets[ctrl_name])
+                    else:
+                        known_count = sum(
+                            1 for candidate in pending[index:]
+                            if candidate not in discovery and ctrl_name in candidate.controllers
+                        )
+                        offer = min(offer, controller_budgets[ctrl_name] / max(1, known_count))
 
             # Enforce minimum: offer nothing rather than an unusably small amount
             if 0 < offer < evse.minPower:
@@ -1579,9 +1602,12 @@ class TWCMaster:
                 if (
                     slaveTWC.lastVINQuery > 0
                     and slaveTWC.vinQueryAttempt < 6
-                    and not slaveTWC.currentVIN
+                    and (not slaveTWC.currentVIN
+                         or slaveTWC.vehicleIdentityVerified is False)
                 ):
                     if (time.time() - slaveTWC.lastVINQuery) >= 60:
+                        slaveTWC.VINData = ["", "", ""]
+                        slaveTWC.expectedVINPart = 0
                         self.queue_background_task(
                             {
                                 "cmd": "getVehicleVIN",
@@ -1713,6 +1739,10 @@ class TWCMaster:
             return False
 
     def saveSettings(self):
+        with self.settingsSaveLock:
+            return self._saveSettingsLocked()
+
+    def _saveSettingsLocked(self):
         # Saves the volatile application settings (such as charger timings,
         # API credentials, etc) to a JSON file
         fileName = self.config["config"]["settingsPath"] + "/settings.json"

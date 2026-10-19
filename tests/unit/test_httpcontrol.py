@@ -656,3 +656,42 @@ class TestHTTPControlResponseCodes:
             httpcontrol.master.chargeNow(32, 3600)
             mock_master.chargeNow.assert_called_once()
 
+
+@pytest.mark.parametrize("payload, backend, expected", [
+    ('{"vin":"VIN","action":"check"}', {"status": "outside_window"}, 200),
+    ('[]', None, 400),
+    ('{"action":"check"}', None, 400),
+    ('{invalid', None, 400),
+    ('{"vin":"VIN"}', ValueError("Unknown vehicle VIN"), 400),
+    ('{"vin":"VIN"}', RuntimeError("State persistence unavailable"), 503),
+    ('{"vin":"VIN"}', None, 503),
+])
+def test_charging_supervisor_handler_boundary(payload, backend, expected):
+    from io import BytesIO
+    import json
+    from urllib.parse import urlparse
+    from TWCManager.Control.HTTPControl import CreateHTTPHandlerClass
+
+    master = Mock()
+    vehicle = Mock()
+    if isinstance(backend, Exception):
+        vehicle.checkVehicleCharging.side_effect = backend
+    else:
+        vehicle.checkVehicleCharging.return_value = backend
+    master.getModuleByName.return_value = vehicle if backend is not None else None
+    handler_class = CreateHTTPHandlerClass(master)
+    handler = handler_class.__new__(handler_class)
+    handler.url = urlparse("/api/checkVehicleCharging")
+    handler.post_data = payload.encode('utf-8')
+    handler.debugLogAPI = Mock()
+    handler.wfile = BytesIO()
+    handler.send_response = Mock()
+    handler.send_header = Mock()
+    handler.end_headers = Mock()
+    handler.do_API_POST()
+    handler.send_response.assert_called_once_with(expected)
+    body = json.loads(handler.wfile.getvalue())
+    if expected == 200:
+        assert body["status"] == "outside_window"
+    else:
+        assert "error" in body

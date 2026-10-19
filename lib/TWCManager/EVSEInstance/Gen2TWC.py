@@ -7,8 +7,6 @@ participate in the controller-agnostic power distribution algorithm.
 Ported from ngardiner/TWCManager#483 (MikeBishop); adapted for current main.
 """
 
-import time
-
 from TWCManager.EVSEInstance.EVSEInstance import EVSEInstance
 from TWCManager.TWCSlave import TWCSlave
 
@@ -82,17 +80,10 @@ class Gen2TWC(EVSEInstance, TWCSlave):
 
     @property
     def wantsToCharge(self) -> bool:
-        """Require fresh heartbeat evidence of a physically connected vehicle.
-
-        Offered capacity and cached VINs do not prove presence. The existing
-        heartbeat predicate also recognizes an idle car before its VIN arrives.
-        """
-        timeout = (
-            self.config.get("interfaces", {}).get("RS485", {}).get("slaveTimeout", 26)
-        )
-        return (
+        """Fresh presence or the selected bounded electrical discovery turn."""
+        return self._electrical_offer_eligible() and (
             self._vehicle_present_for_api_control()
-            and 0 <= time.time() - self.timeLastRx < timeout
+            or self._connector_discovery_selected()
         )
 
     @property
@@ -120,7 +111,8 @@ class Gen2TWC(EVSEInstance, TWCSlave):
 
     @property
     def minPower(self) -> float:
-        return self.convertAmpsToWatts(self.minAmpsTWCSupports, self.currentVoltage)
+        minimum = max(6, self.minAmpsTWCSupports, self.configConfig.get("minAmpsPerTWC", 6))
+        return self.convertAmpsToWatts(minimum, self.currentVoltage)
 
     @property
     def maxPower(self) -> float:

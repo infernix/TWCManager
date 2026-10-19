@@ -5,6 +5,7 @@
 # Read-only methods retain priority-based retries. State-changing backends own
 # their retry policy so a failed BLE command can fall back to TeslaAPI promptly.
 import logging
+import math
 import threading
 import time
 import uuid
@@ -41,6 +42,7 @@ class VehiclePriority:
     def __init__(self, master):
         self.master = master
         self._schedule_lock = threading.RLock()
+        self._watchdog_dispatch = threading.local()
         # commandPolicy in config.json is a hard override. When it is not set
         # there, the policy is runtime-configurable from the Settings page and
         # persisted in settings.json.
@@ -106,13 +108,41 @@ class VehiclePriority:
         return datetime.now().astimezone().tzinfo
 
     def managedScheduleBlocksStart(self, vin, now=None):
-        """Keep managed vehicles stopped outside a confirmed charge window."""
+        """Enforce confirmed windows and persistent per-window watchdog holds."""
+        with self._schedule_lock:
+            vehicle_settings = self.master.settings.get("Vehicles", {}).get(vin, {})
+            if not vehicle_settings.get("managedChargeSchedulingEnabled", False):
+                return False
+            if vehicle_settings.get("managedChargeSchedulesUnconfirmed", False):
+                return True
+            window = self._activeManagedWindow(vin, now)
+            if window is None and self._activeManagedWindow(
+                vin, now, schedules_key="desiredChargeSchedules"
+            ):
+                return True
+            if window is None and getattr(self._watchdog_dispatch, "vin", None) == vin:
+                return True
+            supervisor = vehicle_settings.get("chargingSupervisor", {})
+            if window:
+                if supervisor.get("pausedDate") == window.split("T")[0]:
+                    return True
+                if getattr(self._watchdog_dispatch, "vin", None) == vin:
+                    started = self._watchdog_dispatch.started
+                    if (self._watchdog_dispatch.window != window
+                            or self._watchdog_dispatch.telemetryAge + time.monotonic() - started > 900
+                            or not self._watchdogPowerReady(vin)):
+                        return True
+                if supervisor.get("enabled") and getattr(self._watchdog_dispatch, "vin", None) != vin:
+                    return True
+            if not self.master.config.get("config", {}).get("respectVehicleSchedule", True):
+                return False
+            return window is None
+
+    def _activeManagedWindow(self, vin, now=None, schedules_key="managedChargeSchedules"):
         vehicle_settings = self.master.settings.get("Vehicles", {}).get(vin, {})
         if not vehicle_settings.get("managedChargeSchedulingEnabled", False):
-            return False
-        if not self.master.config.get("config", {}).get("respectVehicleSchedule", True):
-            return False
-        schedules = vehicle_settings.get("managedChargeSchedules", {})
+            return None
+        schedules = vehicle_settings.get(schedules_key, {})
         local_now = now or datetime.now(self._scheduleTimezone())
         if local_now.tzinfo is not None:
             local_now = local_now.astimezone(self._scheduleTimezone()).replace(
@@ -137,7 +167,7 @@ class VehiclePriority:
             if end_at <= start_at:
                 end_at += timedelta(days=1)
             if start_at <= local_now < end_at:
-                return False
+                return f"{schedule['date']}T{schedule['startTime']}/{schedule['endTime']}"
             if end_at <= local_now:
                 expired_dates.append(date_key)
 
@@ -146,13 +176,133 @@ class VehiclePriority:
         if expired_dates:
             self.master.queue_background_task({"cmd": "saveSettings"})
 
-        return True
+        return None
 
     def _getVehicleSettings(self, vin):
         vehicles = self.master.settings.get("Vehicles", {})
         if vin not in vehicles:
             raise ValueError("Unknown vehicle VIN")
         return vehicles[vin]
+
+    def isSupervisedRecovery(self, vin):
+        return getattr(self._watchdog_dispatch, "vin", None) == vin
+
+    def _watchdogPowerReady(self, vin):
+        try:
+            self._requireHomeChargerConnection(vin)
+        except RuntimeError:
+            return False
+        twc = self.master.getTWCbyVIN(vin)
+        minimum = max(twc.minAmpsTWCSupports,
+                      self.master.config.get("config", {}).get("minAmpsPerTWC", 6))
+        return (
+            not self.master.isVehicleStopPending(vin)
+            and not self.master.isShuttingDown()
+            and self.master.settings.get("respondToSlaves", 1) != 0
+            and min(twc.safeAmpsOffer(twc.lastAmpsOffered), twc.reportedAmpsMax) >= minimum
+        )
+
+    def _saveChargingSupervisor(self):
+        self.master.saveSettings()
+        if self.master.lastSaveFailed:
+            raise RuntimeError("Charging supervisor state could not be persisted")
+
+    def checkVehicleCharging(self, vin, action="check", soc=None, chargeLimit=None,
+                             telemetryAge=None, supervise=False):
+        """HA owns retry timing/budgets; this boundary owns physical safety only."""
+        if not isinstance(vin, str) or not vin:
+            raise ValueError("vin must be a non-empty string")
+        vehicle_settings = self._getVehicleSettings(vin)
+        if action not in ("check", "recover", "pause", "resume", "release"):
+            raise ValueError("action must be check, recover, pause, resume or release")
+        if not isinstance(supervise, bool):
+            raise ValueError("supervise must be a boolean")
+        for name, value, maximum in (("soc", soc, 100), ("chargeLimit", chargeLimit, 100),
+                                      ("telemetryAge", telemetryAge, float("inf"))):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                      or not math.isfinite(value) or not 0 <= value <= maximum):
+                raise ValueError(f"{name} must be a non-negative finite number or null")
+        with self._schedule_lock:
+            window = self._activeManagedWindow(vin)
+            desired_window = self._activeManagedWindow(
+                vin, schedules_key="desiredChargeSchedules"
+            )
+            unconfirmed = vehicle_settings.get("managedChargeSchedulesUnconfirmed", False)
+            if unconfirmed or window is None:
+                window = desired_window or window
+            supervisor = vehicle_settings.get("chargingSupervisor", {})
+            changed = False
+            if supervise or action == "release":
+                enabled = action != "release"
+                changed = supervisor.get("enabled", False) != enabled
+                supervisor["enabled"] = enabled
+            if action in ("pause", "resume") and window:
+                supervisor["pausedDate"] = window.split("T")[0] if action == "pause" else None
+                changed = True
+            if changed:
+                vehicle_settings["chargingSupervisor"] = supervisor
+                self._saveChargingSupervisor()
+            data = {"vin": vin, "window": window, "date": None, "start": None,
+                    "end": None, "currentAmps": None, "heartbeatAge": None,
+                    "sustainedSeconds": None, "powerReady": False}
+            if window:
+                data["date"], clocks = window.split("T")
+                data["start"], data["end"] = clocks.split("/")
+
+            def result(status, detail):
+                return dict(data, status=status, detail=detail)
+
+            if window and (unconfirmed or self._activeManagedWindow(vin) is None):
+                return result("schedule_unconfirmed", "Intended managed window is not confirmed on the vehicle")
+            if window is None:
+                return result("outside_window", "No confirmed active managed window")
+            if supervisor.get("pausedDate") == data["date"]:
+                return result("paused", "Automatic starts paused for this window")
+            try:
+                self._requireHomeChargerConnection(vin)
+            except RuntimeError:
+                return result("unverified", "Fresh physical VIN identity is unavailable")
+            twc = self.master.getTWCbyVIN(vin)
+            measured_at = getattr(twc, "chargingHeartbeatMonotonic", None)
+            age = time.monotonic() - measured_at if measured_at is not None else None
+            timeout = self.master.config.get("interfaces", {}).get("RS485", {}).get("slaveTimeout", 26)
+            if (age is None or not 0 <= age < timeout
+                    or getattr(twc, "chargingMeasurementVIN", None) != vin):
+                return result("unverified", "Fresh VIN-associated current measurement is unavailable")
+            data["heartbeatAge"] = age
+            data["currentAmps"] = twc.reportedAmpsActual
+            since = twc.chargingCurrentSinceMonotonic
+            # Duration ends at the last actual heartbeat, not at request time.
+            data["sustainedSeconds"] = max(0, measured_at - since) if since is not None else 0
+            data["powerReady"] = self._watchdogPowerReady(vin)
+            if twc.reportedAmpsActual >= 1:
+                if data["sustainedSeconds"] >= 30:
+                    return result("charging", "Fresh heartbeats confirm sustained current draw")
+                return result("verifying", "Waiting for 30 seconds of sustained current draw")
+            if soc is None or chargeLimit is None or telemetryAge is None or telemetryAge > 900:
+                return result("unverified", "Fresh SOC and charge limit telemetry is required")
+            if soc >= chargeLimit:
+                return result("target_reached", "Vehicle has reached its existing charge limit")
+            if not data["powerReady"]:
+                return result("waiting_for_power", "No live per-car allocation or a stop is pending")
+            if action != "recover":
+                return result("idle", "Eligible for HA-supervised recovery")
+            if not supervisor.get("enabled"):
+                return result("unverified", "Explicit HA supervision is required for recovery")
+            self._saveChargingSupervisor()
+            if self._activeManagedWindow(vin) != window or not self._watchdogPowerReady(vin):
+                return result("waiting_for_power", "Window or allocation changed before dispatch")
+            self._watchdog_dispatch.window = window
+            self._watchdog_dispatch.started = time.monotonic()
+            self._watchdog_dispatch.telemetryAge = telemetryAge
+            self._watchdog_dispatch.vin = vin
+            try:
+                accepted = self.car_api_charge({"charge": True, "vin": vin})
+            finally:
+                self._watchdog_dispatch.vin = None
+            if not accepted or accepted == "error":
+                return result("failed", "Recovery command was not accepted")
+            return result("recovering", "Recovery requested; current draw remains unconfirmed")
 
     @staticmethod
     def _normalizeScheduleTime(value):
@@ -276,6 +426,7 @@ class VehiclePriority:
         if (
             twc is None
             or twc.currentVIN != vin
+            or getattr(twc, "vehicleIdentityVerified", True) is False
             or not twc._vehicle_present_for_api_control()
             or not 0 <= time.time() - twc.timeLastRx < timeout
         ):
@@ -403,14 +554,14 @@ class VehiclePriority:
             desired[0]["endTime"] if len(desired) == 1 else None,
         )
 
-        def match_desired(current):
+        def match_desired(current, requested):
             matches = {}
             used = set()
-            for item in desired:
+            for item in requested:
                 for position, schedule in enumerate(current):
                     if position in used:
                         continue
-                    if self._chargeScheduleMatches(
+                    if ("id" not in item or int(schedule["id"]) == item["id"]) and self._chargeScheduleMatches(
                         schedule,
                         item["date"],
                         item["startTime"],
@@ -427,7 +578,50 @@ class VehiclePriority:
             _, current = self._readChargeSchedules(backend, vin, context)
             self._logSchedule(context, "validate_schedule_ids")
             self._scheduleIDs(current)
-            matched, used = match_desired(current)
+            # Optimizing future intent must not move a window already confirmed
+            # active on this VIN. Stored intent alone is never confirmation.
+            effective = desired
+            now = datetime.now(self._scheduleTimezone())
+            date_key = now.date().isoformat()
+            saved = vehicle_settings.get("managedChargeSchedules", {}).get(date_key)
+            if (scheduling_was_enabled and isinstance(saved, dict)
+                    and saved.get("date") == date_key):
+                try:
+                    start = datetime.combine(
+                        now.date(), datetime.strptime(saved["startTime"], "%H:%M").time(),
+                        tzinfo=now.tzinfo,
+                    )
+                    end = datetime.combine(
+                        now.date(), datetime.strptime(saved["endTime"], "%H:%M").time(),
+                        tzinfo=now.tzinfo,
+                    )
+                    if end <= start:
+                        end += timedelta(days=1)
+                    active = start <= now < end
+                    confirmed = active and any(
+                        int(schedule["id"]) == int(saved["id"])
+                        and self._chargeScheduleMatches(
+                            schedule, now.date(), saved["startTime"],
+                            saved["endTime"], latitude, longitude,
+                        )
+                        for schedule in current
+                    )
+                except (KeyError, TypeError, ValueError):
+                    confirmed = False
+                if confirmed:
+                    pinned = {
+                        "date": now.date(), "startTime": saved["startTime"],
+                        "endTime": saved["endTime"],
+                        "id": int(saved["id"]),
+                    }
+                    effective = [
+                        pinned if item["date"] == now.date() else item
+                        for item in desired
+                    ]
+                    if not any(item["date"] == now.date() for item in desired):
+                        effective.insert(0, pinned)
+                    self._logSchedule(context, "pin_active", "confirmed")
+            matched, used = match_desired(current, effective)
             removed_ids = []
             for position, schedule in enumerate(current):
                 if position in used:
@@ -435,6 +629,8 @@ class VehiclePriority:
                 schedule_id = int(schedule["id"])
                 self._scheduleConnection(vin, context)
                 self._logSchedule(context, "remove")
+                vehicle_settings["managedChargeSchedulesUnconfirmed"] = True
+                self.master.queue_background_task({"cmd": "saveSettings"})
                 if not backend.removeChargeSchedule(vin, schedule_id):
                     self._logSchedule(
                         context, "remove", "failed", "remove_not_acknowledged"
@@ -445,12 +641,14 @@ class VehiclePriority:
                 removed_ids.append(schedule_id)
 
             added_ids = []
-            for item in desired:
+            for item in effective:
                 date_key = item["date"].isoformat()
                 if date_key in matched:
                     continue
                 self._scheduleConnection(vin, context)
                 self._logSchedule(context, "add")
+                vehicle_settings["managedChargeSchedulesUnconfirmed"] = True
+                self.master.queue_background_task({"cmd": "saveSettings"})
                 schedule_id = backend.addChargeSchedule(vin, item["vehicle"])
                 if not schedule_id:
                     self._logSchedule(context, "add", "failed", "add_not_acknowledged")
@@ -460,8 +658,8 @@ class VehiclePriority:
             _, confirmed = self._readChargeSchedules(
                 backend, vin, context, "confirm_authoritative_schedules"
             )
-            confirmed_matches, confirmed_used = match_desired(confirmed)
-            if len(confirmed_matches) != len(desired) or len(confirmed_used) != len(
+            confirmed_matches, confirmed_used = match_desired(confirmed, effective)
+            if len(confirmed_matches) != len(effective) or len(confirmed_used) != len(
                 confirmed
             ):
                 self._logSchedule(
@@ -472,7 +670,7 @@ class VehiclePriority:
                 )
 
             managed = {}
-            for item in desired:
+            for item in effective:
                 date_key = item["date"].isoformat()
                 schedule_id = int(confirmed_matches[date_key][1]["id"])
                 managed[date_key] = {
@@ -483,6 +681,7 @@ class VehiclePriority:
                 }
             self._logSchedule(context, "confirm", "confirmed")
             vehicle_settings["managedChargeSchedules"] = managed
+            vehicle_settings["managedChargeSchedulesUnconfirmed"] = False
             self.master.queue_background_task({"cmd": "saveSettings"})
             return {
                 "vin": vin,
@@ -494,9 +693,18 @@ class VehiclePriority:
         self._logSchedule(context, "lock", "waiting")
         with self._schedule_lock:
             self._logSchedule(context, "lock", "acquired")
-            self._scheduleConnection(vin, context)
+            scheduling_was_enabled = vehicle_settings.get(
+                "managedChargeSchedulingEnabled", False
+            )
+            vehicle_settings["desiredChargeSchedules"] = {
+                item["date"].isoformat(): {
+                    "date": item["date"].isoformat(),
+                    "startTime": item["startTime"],
+                    "endTime": item["endTime"],
+                }
+                for item in desired
+            }
             vehicle_settings["managedChargeSchedulingEnabled"] = True
-            vehicle_settings["managedChargeSchedules"] = {}
             self.master.queue_background_task({"cmd": "saveSettings"})
             return self._scheduleOperation(
                 vin, "setManagedChargeSchedules", reconcile, context
@@ -513,8 +721,12 @@ class VehiclePriority:
                 }
             ],
         )
-        result["date"] = result["schedules"][0]["date"]
-        result["scheduleID"] = result["schedules"][0]["id"]
+        requested = next(
+            schedule for schedule in result["schedules"]
+            if schedule["date"] == str(schedule_date)
+        )
+        result["date"] = requested["date"]
+        result["scheduleID"] = requested["id"]
         return result
 
     def clearManagedChargeSchedule(self, vin):
@@ -529,6 +741,8 @@ class VehiclePriority:
             for schedule_id in schedule_ids:
                 self._scheduleConnection(vin, context)
                 self._logSchedule(context, "remove")
+                vehicle_settings["managedChargeSchedulesUnconfirmed"] = True
+                self.master.queue_background_task({"cmd": "saveSettings"})
                 if not backend.removeChargeSchedule(vin, schedule_id):
                     self._logSchedule(
                         context, "remove", "failed", "remove_not_acknowledged"
@@ -545,6 +759,10 @@ class VehiclePriority:
                     self._logSchedule(context, "confirm", "failed", "schedules_remain")
                     raise RuntimeError("Vehicle did not confirm all schedules cleared")
             self._logSchedule(context, "confirm", "confirmed")
+            vehicle_settings["managedChargeSchedules"] = {}
+            vehicle_settings["desiredChargeSchedules"] = {}
+            vehicle_settings["managedChargeSchedulesUnconfirmed"] = False
+            self.master.queue_background_task({"cmd": "saveSettings"})
             return {
                 "vin": vin,
                 "removedScheduleIDs": removed_ids,
@@ -554,9 +772,6 @@ class VehiclePriority:
         self._logSchedule(context, "lock", "waiting")
         with self._schedule_lock:
             self._logSchedule(context, "lock", "acquired")
-            self._scheduleConnection(vin, context)
-            vehicle_settings["managedChargeSchedules"] = {}
-            self.master.queue_background_task({"cmd": "saveSettings"})
             return self._scheduleOperation(
                 vin, "clearManagedChargeSchedule", reconcile, context
             )
@@ -573,6 +788,10 @@ class VehiclePriority:
                     "managedChargeSchedulingEnabled", False
                 ),
                 "managedSchedules": vehicle_settings.get("managedChargeSchedules", {}),
+                "desiredSchedules": vehicle_settings.get("desiredChargeSchedules", {}),
+                "scheduleUnconfirmed": vehicle_settings.get(
+                    "managedChargeSchedulesUnconfirmed", False
+                ),
                 "vehicleState": state,
             }
 
@@ -619,6 +838,17 @@ class VehiclePriority:
                     and args
                     and isinstance(args[0], dict)
                     and args[0].get("charge") is True
+                    and isinstance(self.master.settings, dict)
+                    and args[0].get("vin") in self.master.settings.get("Vehicles", {})
+                    and self.managedScheduleBlocksStart(args[0]["vin"])
+                ):
+                    return False
+
+                if (
+                    name == "car_api_charge"
+                    and args
+                    and isinstance(args[0], dict)
+                    and args[0].get("charge") is True
                     and self.master.isVehicleStopPending(args[0].get("vin")) is True
                 ):
                     logger.info(
@@ -643,6 +873,13 @@ class VehiclePriority:
                 for attempt in range(max_attempts):
                     try:
                         # Check if module has the requested method
+                        if (name == "car_api_charge" and args and isinstance(args[0], dict)
+                                and args[0].get("charge") is True
+                                and getattr(self._watchdog_dispatch, "vin", None)):
+                            vin = self._watchdog_dispatch.vin
+                            if (self.managedScheduleBlocksStart(vin)
+                                    or not self._watchdogPowerReady(vin)):
+                                return False
                         if hasattr(module_ref, name):
                             if attempt > 0:
                                 logger.debug(

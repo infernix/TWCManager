@@ -2,6 +2,7 @@
 # Publishes the provided key and value pair to the provided topic prefix
 
 import logging
+import math
 import time
 import json
 import os
@@ -42,6 +43,9 @@ class MQTTStatus:
     def __init__(self, master):
         self.__config = master.config
         self.__master = master
+        self.__msgRate = {}
+        self.__lastMeasurement = None
+        self.__measurementHistory = []
 
         try:
             self.__configMQTT = self.__config["status"]["MQTT"]
@@ -148,22 +152,14 @@ class MQTTStatus:
                 f"MQTT connection failed: {error_msg} (rc={rc})",
             )
 
-    def mqttDisconnected(self, client, userdata, *extra):
-        """
-        Called when the MQTT client disconnects from the broker.
+    def mqttDisconnected(
+        self, client, userdata, disconnect_flags, reason_code=None, properties=None
+    ):
+        """Handle Paho v2 disconnects, including its unhashable ReasonCode.
 
-        Supports both:
-        - Paho 1.x: on_disconnect(client, userdata, rc)
-        - Paho 2.x: on_disconnect(client, userdata, flags, rc, properties)
+        On Paho v1 the third positional argument is the integer return code.
         """
-        # Determine rc from the extra args
-        # old API: extra == (rc,)
-        # new API: extra == (flags, rc, properties)
-        rc = 0
-        if len(extra) == 1:
-            rc = extra[0]
-        elif len(extra) >= 2:
-            rc = extra[1]
+        rc = disconnect_flags if reason_code is None else reason_code
 
         self.connected = False
         self.connectionState = 0
@@ -186,6 +182,63 @@ class MQTTStatus:
             if str(value) == "0":
                 self.setStatus(twc, "amps_in_use", "ampsInUse", 0, "A")
         self.__carsCharging[twident] = str(value)
+
+    def _publish_current_measurement(self):
+        """Publish actual heartbeat samples, never refresh cached values' age."""
+        slaves = list(self.__master.getSlaveTWCs())
+        samples = [
+            (
+                bytes(slave.TWCID),
+                getattr(slave, "chargingHeartbeatMonotonic", None),
+                getattr(slave, "chargingHeartbeatEpoch", None),
+                slave.reportedAmpsActual,
+            )
+            for slave in slaves
+        ]
+        fingerprint = tuple(sorted(sample[:3] for sample in samples))
+        if fingerprint == self.__lastMeasurement or not any(
+            sample[1] is not None for sample in samples
+        ):
+            return
+
+        now = time.monotonic()
+        epoch_now = time.time()
+        valid = bool(samples)
+        observed_at = None
+        amps = 0
+        for _, heartbeat, epoch, current in samples:
+            if not math.isfinite(current) or current < 0:
+                valid = False
+            else:
+                amps += current
+            if (
+                heartbeat is None
+                or epoch is None
+                or not math.isfinite(heartbeat)
+                or not math.isfinite(epoch)
+                or not 0 <= now - heartbeat < 26
+                or not 0 <= epoch_now - epoch < 26
+            ):
+                valid = False
+            sample_epoch = epoch if epoch is not None and math.isfinite(epoch) else 0
+            observed_at = (
+                sample_epoch if observed_at is None else min(observed_at, sample_epoch)
+            )
+
+        history = [
+            entry for entry in self.__measurementHistory if 0 <= now - entry[0] <= 90
+        ]
+        history.append((now, [observed_at, amps, valid]))
+        history = history[-100:]
+        payload = json.dumps({
+            "amps": amps, "observedAt": observed_at, "valid": valid,
+            "samples": [entry[1] for entry in history],
+        })
+        if self.setStatus(
+            b"all", "current_measurement", "currentMeasurement", payload, ""
+        ):
+            self.__lastMeasurement = fingerprint
+            self.__measurementHistory = history
 
     def _determine_classes(self, unit):
         device_class = None
@@ -303,8 +356,11 @@ class MQTTStatus:
         if key_camelcase == "carsCharging":
             self._handleCarsCharging(twcid, twident, value)
 
+        if key_camelcase == "totalAmpsInUse":
+            self._publish_current_measurement()
+
         # Home Assistant discovery (publish once)
-        if self.homeassistantDiscovery:
+        if self.homeassistantDiscovery and key_camelcase != "currentMeasurement":
             self._publish_discovery_if_needed(
                 twident=twident,
                 key_underscore=key_underscore,
@@ -322,9 +378,12 @@ class MQTTStatus:
         # when we last sent a message. If it was less than msgRatePerTopic
         # seconds ago, we dampen it.
         now = time.time()
-        # VIN transitions drive plug-in automation; never drop them as telemetry.
+        # Identity transitions and measured currents must not wait for the
+        # general telemetry limiter, including unchanged heartbeat samples.
         if (
-            key_camelcase != "currentVehicleVIN"
+            key_camelcase not in (
+                "currentVehicleVIN", "ampsInUse", "totalAmpsInUse", "currentMeasurement"
+            )
             and self.__msgRatePerTopic
             and topic in self.__msgRate
         ):
@@ -361,6 +420,8 @@ class MQTTStatus:
     @staticmethod
     def _get_mqtt_error_message(rc: int) -> str:
         """Map MQTT error codes to human-readable messages."""
+        if not isinstance(rc, int):
+            return str(rc)
         error_map = {
             0: "Success",
             1: "Connection refused - unacceptable protocol version",

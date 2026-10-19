@@ -657,7 +657,9 @@ class TeslaAPI:
         logger.log(logging.INFO8, "startOrStop is set to " + str(startOrStop))
 
         for vehicle in vehicles:
-            if charge and vehicle.stopAskingToStartCharging:
+            priority = self.master.getModuleByName("VehiclePriority") if charge else None
+            recovering = priority and priority.isSupervisedRecovery(vehicle.VIN) is True
+            if charge and vehicle.stopAskingToStartCharging and not recovering:
                 logger.log(
                     logging.INFO8,
                     "Don't charge "
@@ -792,6 +794,11 @@ class TeslaAPI:
             # Retry up to 3 times on certain errors.
             for _ in range(0, 3):
                 try:
+                    if charge:
+                        priority = self.master.getModuleByName("VehiclePriority")
+                        if (self.master.isVehicleStopPending(vehicle.VIN) is True
+                                or (priority and priority.managedScheduleBlocksStart(vehicle.VIN) is True)):
+                            break
                     req = self.session.post(
                         url, headers=headers, verify=self.verifyCert
                     )

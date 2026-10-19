@@ -88,6 +88,16 @@ class TWCSlave:
         )
         self.startStopDelay = self.configConfig.get("startStopDelay", 60)
         self.vehicleModule = self.get_vehicle_module()
+        self.chargingHeartbeatMonotonic = None
+        self.chargingHeartbeatEpoch = None
+        self.discoveryStartedMonotonic = None
+        self.discoveryLastTurnMonotonic = float("-inf")
+        self.chargingCurrentSinceMonotonic = None
+        self.chargingMeasurementVIN = None
+        self.vehicleIdentityVerified = False
+        self.vehicleAbsentSinceMonotonic = None
+        self.expectedVINPart = None
+        self.VINData = ["", "", ""]
 
     def get_vehicle_module(self):
         # Try to use VehiclePriority proxy for fallback logic
@@ -111,17 +121,78 @@ class TWCSlave:
         logger.error("No vehicle module enabled")
         return None
 
+    def _electrical_offer_eligible(self):
+        """Only received, fresh, non-error heartbeats authorize an offer."""
+        received = self.chargingHeartbeatMonotonic
+        timeout = self.config.get("interfaces", {}).get("RS485", {}).get("slaveTimeout", 26)
+        return (
+            received is not None
+            and 0 <= time.monotonic() - received < timeout
+            and self.reportedState != 0x02
+            and self.master.settings.get("respondToSlaves", 1) != 0
+            and getattr(self.master, "isShuttingDown", lambda: False)() is not True
+        )
+
+    def _connector_discovery_selected(self):
+        """Give unknown connectors bounded, oldest-served-first minimum offers.
+
+        One 60-second turn permits a sleeping car to respond without heartbeat
+        offer churn. Outstanding offers/draw are still reserved by safeAmpsOffer
+        while a turn is handed over; selection never grants vehicle API authority.
+        """
+        if not self._electrical_offer_eligible() or self._vehicle_present_for_api_control():
+            return False
+        candidates = [
+            slave for slave in self.master.getSlaveTWCs()
+            if isinstance(slave, TWCSlave)
+            and slave._electrical_offer_eligible()
+            and not slave._vehicle_present_for_api_control()
+        ]
+        now = time.monotonic()
+        for slave in candidates:
+            started = slave.discoveryStartedMonotonic
+            if started is not None and 0 <= now - started < 60:
+                return slave is self
+        return bool(candidates) and min(
+            candidates, key=lambda slave: (slave.discoveryLastTurnMonotonic, bytes(slave.TWCID))
+        ) is self
+
     def _vehicle_present_for_api_control(self):
         """Return whether the heartbeat proves a vehicle is connected."""
         return self.reportedAmpsActual >= 1.0 or self.reportedState not in (0x00, 0x02)
 
+    def _vehicle_identity_verified_for_api_control(self):
+        return bool(self.currentVIN) and self.vehicleIdentityVerified and self._vehicle_present_for_api_control()
+
+    def _accept_vehicle_vin_part(self, vinPart, data):
+        if (not self._vehicle_present_for_api_control()
+                or self.lastVINQuery <= 0 or vinPart != self.expectedVINPart):
+            return False
+        self.VINData[vinPart] = data.decode("utf-8").rstrip("\x00")
+        self.expectedVINPart = vinPart + 1
+        return True
+
+    def _confirm_current_vehicle_identity(self, vin):
+        if not self._vehicle_present_for_api_control() or self.expectedVINPart != 3:
+            return False
+        if self.currentVIN and self.currentVIN != vin:
+            self.lastVIN = self.currentVIN
+        self.currentVIN = vin
+        self.vehicleIdentityVerified = True
+        self.expectedVINPart = None
+        self.lastVINQuery = 0
+        self.vinQueryAttempt = 0
+        return True
+
     def _queue_current_vehicle_vin_query(self):
         if (
-            self.currentVIN
+            (self.currentVIN and self.vehicleIdentityVerified)
             or self.lastVINQuery > 0
             or not self._vehicle_present_for_api_control()
         ):
             return False
+        self.VINData = ["", "", ""]
+        self.expectedVINPart = 0
         self.master.queue_background_task(
             {
                 "cmd": "getVehicleVIN",
@@ -140,13 +211,40 @@ class TWCSlave:
         self.currentVIN = ""
         self.lastVINQuery = 0
         self.vinQueryAttempt = 0
+        self.vehicleIdentityVerified = False
+        self.expectedVINPart = None
+        self.chargingCurrentSinceMonotonic = None
+        self.chargingMeasurementVIN = None
         self.master.updateVINStatus()
 
     def _handle_vehicle_presence_transition(self, vehicle_was_present):
-        vehicle_is_present = self._vehicle_present_for_api_control()
-        if vehicle_was_present and not vehicle_is_present:
+        now = time.monotonic()
+        timeout = self.config.get("interfaces", {}).get("RS485", {}).get("slaveTimeout", 26)
+        if self.reportedState == 0x02 or not self._vehicle_present_for_api_control():
+            # Ready/zero-current heartbeats are ambiguous. Retain display identity,
+            # but revoke command authority until the connector supplies a fresh VIN.
+            self.vehicleIdentityVerified = False
+            self.APIcontrol = False
+            self.VINData = ["", "", ""]
+            self.expectedVINPart = None
+            self.lastVINQuery = 0
+            self.vinQueryAttempt = 0
+            self.chargingCurrentSinceMonotonic = None
+            self.chargingMeasurementVIN = None
+            if self.vehicleAbsentSinceMonotonic is None:
+                self.vehicleAbsentSinceMonotonic = now
+            if (self.reportedState == 0x02
+                    or now - self.vehicleAbsentSinceMonotonic >= timeout):
+                if self.currentVIN:
+                    self._clear_current_vehicle_identity()
+            return
+        # A return after a heartbeat gap can also cross the debounce boundary.
+        if (self.vehicleAbsentSinceMonotonic is not None
+                and now - self.vehicleAbsentSinceMonotonic >= timeout
+                and self.currentVIN):
             self._clear_current_vehicle_identity()
-        elif not vehicle_was_present and vehicle_is_present and not self.currentVIN:
+        self.vehicleAbsentSinceMonotonic = None
+        if not vehicle_was_present or not self.vehicleIdentityVerified:
             self._queue_current_vehicle_vin_query()
 
     def _apply_vehicle_rate_control(self, desiredAmpsOffered, chargeRateControl):
@@ -158,7 +256,7 @@ class TWCSlave:
         )
         if not useVehicleControl:
             return None
-        if not self._vehicle_present_for_api_control():
+        if not self._vehicle_identity_verified_for_api_control():
             self.APIcontrol = False
             return None
 
@@ -195,6 +293,8 @@ class TWCSlave:
         return self.wiringMaxAmps
 
     def _queue_vehicle_rate(self, chargeRate):
+        if not self._vehicle_identity_verified_for_api_control():
+            return False
         vehicle = self.getCurrentVehicle()
         vin = getattr(vehicle, "VIN", None)
         if not vin:
@@ -676,19 +776,20 @@ class TWCSlave:
                         + str(self.reportedAmpsActual)
                         + " < 4"
                     )
-                    self.master.cancelStopCarsCharging(self.currentVIN or self.lastVIN)
+                    if self._vehicle_identity_verified_for_api_control():
+                        self.master.cancelStopCarsCharging(self.currentVIN)
                 else:
                     # Car is trying to charge, so stop it via car API.
                     # car_api_charge() will prevent telling the car to start or stop
                     # more than once per minute. Once the car gets the message to
                     # stop, reportedAmpsActualSignificantChangeMonitor should drop
                     # to near zero within a few seconds.
-                    self.master.stopCarsCharging(self.currentVIN)
+                    if self._vehicle_identity_verified_for_api_control():
+                        self.master.stopCarsCharging(self.currentVIN)
             elif (
                 self.lastAmpsOffered >= self.config["config"]["minAmpsPerTWC"]
                 and self.reportedAmpsActual < 1.0
-                and self._vehicle_present_for_api_control()
-                and bool(self.currentVIN)
+                and self._vehicle_identity_verified_for_api_control()
             ):
                 # try starting charge via car api.
                 self.master.startCarsCharging(self.currentVIN)
@@ -727,6 +828,7 @@ class TWCSlave:
         self.reportedAmpsActual = ((heartbeatData[3] << 8) + heartbeatData[4]) / 100
         self.reportedState = heartbeatData[0]
         self._handle_vehicle_presence_transition(vehicle_was_present)
+        self._record_charging_measurement()
         self.refreshingChargerLoadStatus()
 
         if self.reportedState == 0x02:
@@ -1161,8 +1263,8 @@ class TWCSlave:
         # final value for desiredAmpsOffered.
         desiredAmpsOffered = self.set_last_amps_offered(desiredAmpsOffered)
 
-        if desiredAmpsOffered > 0:
-            self.master.cancelStopCarsCharging(self.currentVIN or self.lastVIN)
+        if desiredAmpsOffered > 0 and self._vehicle_identity_verified_for_api_control():
+            self.master.cancelStopCarsCharging(self.currentVIN)
 
         # See notes in send_slave_heartbeat() for details on how we transmit
         # desiredAmpsOffered and the meaning of the code in
@@ -1214,6 +1316,21 @@ class TWCSlave:
         if logger.getEffectiveLevel() <= logging.INFO:
             self.print_status(heartbeatData)
 
+    def _record_charging_measurement(self):
+        """Called only for received slave heartbeats, never cached status reads."""
+        now = time.monotonic()
+        previous = self.chargingHeartbeatMonotonic
+        timeout = self.master.config.get("interfaces", {}).get("RS485", {}).get("slaveTimeout", 26)
+        if (previous is None or not 0 <= now - previous < timeout
+                or self.chargingMeasurementVIN != self.currentVIN
+                or not self._vehicle_identity_verified_for_api_control() or self.reportedAmpsActual < 1):
+            self.chargingCurrentSinceMonotonic = None
+        if self._vehicle_identity_verified_for_api_control() and self.reportedAmpsActual >= 1 and self.chargingCurrentSinceMonotonic is None:
+            self.chargingCurrentSinceMonotonic = now
+        self.chargingHeartbeatMonotonic = now
+        self.chargingHeartbeatEpoch = time.time()
+        self.chargingMeasurementVIN = self.currentVIN
+
     def set_last_amps_offered(self, desiredAmpsOffered):
         # self.lastAmpsOffered should only be changed using this sub.
 
@@ -1225,6 +1342,23 @@ class TWCSlave:
             + ")"
         )
 
+        safe = self.safeAmpsOffer(desiredAmpsOffered)
+        if safe > 0 and not self._vehicle_present_for_api_control():
+            if self.discoveryStartedMonotonic is None:
+                self.discoveryStartedMonotonic = time.monotonic()
+                self.discoveryLastTurnMonotonic = self.discoveryStartedMonotonic
+        else:
+            self.discoveryStartedMonotonic = None
+        if safe != self.lastAmpsOffered:
+            self.lastAmpsOffered = safe
+            self.timeLastAmpsOfferedChanged = time.time()
+
+        self._publishStatus("amps_offered", "ampsOffered", self.lastAmpsOffered, "A")
+        self._publishStatus("amps_desired", "ampsDesired", desiredAmpsOffered, "A")
+        return self.lastAmpsOffered
+
+    def safeAmpsOffer(self, desiredAmpsOffered):
+        """Read-only form of the shared electrical allocation clamp."""
         # Reserve both outstanding offers and actual draw: a car can still be
         # ramping down, or can start taking an offer it has not yet used.
         budget = max(
@@ -1235,24 +1369,34 @@ class TWCSlave:
             ),
         )
         reserved = sum(
-            max(0, other.lastAmpsOffered, other.reportedAmpsActual)
+            max(0, other.lastAmpsOffered, other.reportedAmpsActual,
+                other.reportedAmpsMax if isinstance(other, TWCSlave) else 0)
             for other in self.master.getSlaveTWCs()
             if other.TWCID != self.TWCID
         )
         safe = max(
             0, int(min(desiredAmpsOffered, self.wiringMaxAmps, budget - reserved))
         )
-        minimum = max(self.minAmpsTWCSupports, self.config["config"]["minAmpsPerTWC"])
-        if safe < minimum or not self._vehicle_present_for_api_control():
+        minimum = max(6, self.minAmpsTWCSupports, self.config["config"]["minAmpsPerTWC"])
+        if not self._electrical_offer_eligible():
+            return 0
+        if not self._vehicle_present_for_api_control():
+            if not self._connector_discovery_selected():
+                return 0
+            # Reserve a minimum for known-present connectors even before their
+            # next allocation heartbeat. Discovery must never take that slot.
+            known_reserve = sum(
+                max(minimum, other.lastAmpsOffered, other.reportedAmpsActual, other.reportedAmpsMax)
+                for other in self.master.getSlaveTWCs()
+                if other.TWCID != self.TWCID
+                and isinstance(other, TWCSlave)
+                and other._electrical_offer_eligible()
+                and other._vehicle_present_for_api_control()
+            )
+            safe = min(safe, minimum, max(0, int(budget - known_reserve)))
+        if safe < minimum:
             safe = 0
-        if safe != self.lastAmpsOffered:
-            self.lastAmpsOffered = safe
-            self.timeLastAmpsOfferedChanged = time.time()
-
-        self._publishStatus("amps_offered", "ampsOffered", self.lastAmpsOffered, "A")
-        self._publishStatus("amps_desired", "ampsDesired", desiredAmpsOffered, "A")
-
-        return self.lastAmpsOffered
+        return safe
 
     def _publishStatus(self, key_underscore, key_camelcase, value, unit):
         for module in self.master.getModulesByType("Status"):
@@ -1292,7 +1436,7 @@ class TWCSlave:
         ) * self.master.getRealPowerFactor(self.reportedAmpsActual)
 
     def getCurrentVehicle(self):
-        if not self.currentVIN:
+        if not self._vehicle_identity_verified_for_api_control():
             return None
         for vehicle in self.master.getModuleByName("TeslaAPI").getCarApiVehicles():
             if self.currentVIN == vehicle.VIN:

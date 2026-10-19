@@ -462,6 +462,7 @@ class TestTWCSlaveVehicleRateControl:
         }
         slave = TWCSlave(bytearray(b"AB"), 32, config, master)
         slave.currentVIN = "TESTVIN"
+        slave.vehicleIdentityVerified = True
         slave.reportedState = 3
         return slave
 
@@ -610,9 +611,7 @@ class TestTWCSlaveVehicleRateControl:
             }
         )
 
-    def test_departure_moves_current_vin_to_history_and_clears_query(self, slave):
-        slave.currentVIN = "TESTVIN"
-
+    def test_departure_moves_current_vin_to_history_after_continuous_absence(self, slave):
         slave.lastVIN = "OLDVIN"
         slave.VINData = ["TESTVIN", "", ""]
         slave.lastVINQuery = 42
@@ -620,7 +619,14 @@ class TestTWCSlaveVehicleRateControl:
         slave.reportedState = 0
         slave.reportedAmpsActual = 0
 
-        slave._handle_vehicle_presence_transition(vehicle_was_present=True)
+        with patch("TWCManager.TWCSlave.time.monotonic", return_value=100):
+            slave._handle_vehicle_presence_transition(vehicle_was_present=True)
+        with patch("TWCManager.TWCSlave.time.monotonic", return_value=125.99):
+            slave._handle_vehicle_presence_transition(vehicle_was_present=False)
+        assert slave.currentVIN == "TESTVIN"
+        slave.master.updateVINStatus.assert_not_called()
+        with patch("TWCManager.TWCSlave.time.monotonic", return_value=126):
+            slave._handle_vehicle_presence_transition(vehicle_was_present=False)
 
         assert slave.currentVIN == ""
         assert slave.lastVIN == "TESTVIN"
@@ -628,3 +634,110 @@ class TestTWCSlaveVehicleRateControl:
         assert slave.lastVINQuery == 0
         assert slave.vinQueryAttempt == 0
         slave.master.updateVINStatus.assert_called_once_with()
+
+    def test_ready_chatter_retains_display_identity_but_requires_fresh_vin(self, slave):
+        slave.reportedState = 0
+        slave.reportedAmpsActual = 0
+        with patch("TWCManager.TWCSlave.time.monotonic", return_value=100):
+            slave._handle_vehicle_presence_transition(True)
+        assert slave.currentVIN == "TESTVIN"
+        assert slave._apply_vehicle_rate_control(4, 3) is None
+        assert not slave._vehicle_identity_verified_for_api_control()
+        slave.master.queue_background_task.assert_not_called()
+        slave.reportedState = 9
+        with patch("TWCManager.TWCSlave.time.monotonic", return_value=102):
+            slave._handle_vehicle_presence_transition(False)
+        assert slave.currentVIN == "TESTVIN"
+        slave.master.updateVINStatus.assert_not_called()
+        assert not slave._vehicle_identity_verified_for_api_control()
+        assert slave.master.queue_background_task.call_args[0][0]["cmd"] == "getVehicleVIN"
+        for part, data in enumerate((b"TESTVIN", b"", b"")):
+            assert slave._accept_vehicle_vin_part(part, data)
+        assert slave._confirm_current_vehicle_identity("TESTVIN")
+        assert slave._vehicle_identity_verified_for_api_control()
+        with patch("TWCManager.TWCSlave.time.monotonic", return_value=130):
+            slave._handle_vehicle_presence_transition(True)
+        assert slave.currentVIN == "TESTVIN"
+        slave.master.updateVINStatus.assert_not_called()
+
+    def test_fast_swap_never_targets_retained_previous_vin(self, slave):
+        slave.config["config"].update(
+            wiringMaxAmpsAllTWCs=16, minAmpsPerTWC=6
+        )
+        slave.master.settings = {}
+        slave.master.hex_str.return_value = "4142"
+        slave.master.getModulesByType.return_value = []
+        slave.master.getMaxAmpsToDivideAmongSlaves.return_value = 16
+        slave.master.getSlaveTWCs.return_value = [slave]
+        slave.lastAmpsOffered = 0
+        slave.reportedAmpsMax = 0
+        slave.VINData = ["OLDPART", "", ""]
+        slave.reportedState = 0
+        slave.reportedAmpsActual = 0
+        with patch("TWCManager.TWCSlave.time.monotonic", return_value=100):
+            slave._handle_vehicle_presence_transition(True)
+            slave.chargingHeartbeatMonotonic = 100
+            assert slave.set_last_amps_offered(16) == 6
+            assert not slave._queue_vehicle_rate(6)
+            assert slave.getCurrentVehicle() is None
+        assert not slave._accept_vehicle_vin_part(2, b"OLD")
+        slave.reportedState = 9
+        with patch("TWCManager.TWCSlave.time.monotonic", return_value=102):
+            slave._handle_vehicle_presence_transition(False)
+        assert slave.currentVIN == "TESTVIN"
+        assert slave._apply_vehicle_rate_control(4, 3) is None
+        assert not slave._queue_vehicle_rate(4)
+        assert slave.getCurrentVehicle() is None
+        assert not slave._accept_vehicle_vin_part(1, b"STALE")
+        assert not slave._confirm_current_vehicle_identity("TESTVIN")
+        assert slave._accept_vehicle_vin_part(0, b"NEWVEHI")
+        assert slave._accept_vehicle_vin_part(1, b"CLE1234")
+        assert slave._accept_vehicle_vin_part(2, b"567")
+        assert slave._confirm_current_vehicle_identity("NEWVEHICLE1234567")
+        assert slave.currentVIN == "NEWVEHICLE1234567"
+        assert slave._vehicle_identity_verified_for_api_control()
+        assert all(call.args[0]["cmd"] != "setChargeRate"
+                   for call in slave.master.queue_background_task.call_args_list)
+
+    def test_error_clears_identity_immediately(self, slave):
+        slave.reportedState = 2
+        slave.reportedAmpsActual = 0
+        slave._handle_vehicle_presence_transition(True)
+        assert slave.currentVIN == ""
+        assert slave.lastVIN == "TESTVIN"
+        assert not slave._vehicle_identity_verified_for_api_control()
+        slave.master.updateVINStatus.assert_called_once_with()
+
+    def test_return_after_long_absence_queries_new_identity(self, slave):
+        slave.reportedState = 0
+        slave.reportedAmpsActual = 0
+        with patch("TWCManager.TWCSlave.time.monotonic", return_value=100):
+            slave._handle_vehicle_presence_transition(True)
+        slave.reportedState = 9
+        with patch("TWCManager.TWCSlave.time.monotonic", return_value=126):
+            slave._handle_vehicle_presence_transition(False)
+        assert slave.currentVIN == ""
+        assert slave.lastVIN == "TESTVIN"
+        assert slave.master.queue_background_task.call_args[0][0]["cmd"] == "getVehicleVIN"
+
+    def test_retained_unverified_identity_retries_full_vin_query(self, slave):
+        from TWCManager.TWCMaster import TWCMaster
+
+        slave.vehicleIdentityVerified = False
+        slave.lastVINQuery = 39
+        slave.vinQueryAttempt = 1
+        slave.VINData = ["PARTIAL", "", ""]
+        slave.expectedVINPart = 1
+        slave.master.getSlaveTWCs.return_value = [slave]
+        with patch("TWCManager.TWCMaster.time.time", return_value=100):
+            TWCMaster.retryVINQuery(slave.master)
+        assert slave.currentVIN == "TESTVIN"
+        assert not slave._vehicle_identity_verified_for_api_control()
+        slave.master.queue_background_task.assert_called_once_with(
+            {"cmd": "getVehicleVIN", "slaveTWC": slave.TWCID, "vinPart": 0}
+        )
+        assert slave._accept_vehicle_vin_part(0, b"NEWVEHI")
+        assert slave._accept_vehicle_vin_part(1, b"CLE1234")
+        assert slave._accept_vehicle_vin_part(2, b"567")
+        assert slave._confirm_current_vehicle_identity("NEWVEHICLE1234567")
+        assert slave.currentVIN == "NEWVEHICLE1234567"

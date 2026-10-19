@@ -241,7 +241,9 @@ class TeslaBLE:
                     )
                     return False
                 if charge:
-                    if self._stopAskingToStartCharging.get(vin):
+                    priority = self.master.getModuleByName("VehiclePriority")
+                    recovering = priority and priority.isSupervisedRecovery(vin) is True
+                    if self._stopAskingToStartCharging.get(vin) and not recovering:
                         logger.debug(
                             "BLE: not re-requesting charge start for %s: already in desired state"
                             % vin
@@ -776,6 +778,11 @@ class TeslaBLE:
                 logger.warning(
                     f"Wake command may have failed for {vin}, proceeding with charge start"
                 )
+
+            priority = self.master.getModuleByName("VehiclePriority")
+            if (self._isVehicleStopPending(vin)
+                    or (priority and priority.managedScheduleBlocksStart(vin) is True)):
+                return False
 
             ret = self.sendCommand(vin, "charging-start")
             if ret is None:

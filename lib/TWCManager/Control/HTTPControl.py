@@ -956,6 +956,38 @@ def CreateHTTPHandlerClass(master):
                         json.dumps({"error": "offset is required"}).encode("utf-8")
                     )
 
+            elif self.url.path == "/api/checkVehicleCharging":
+                success, data, error_msg = APIValidator.validate_json(self.post_data)
+                if not success or not isinstance(data, dict):
+                    self.sendJSON(400, {"error": error_msg or "Expected a JSON object"})
+                    return
+                if "vin" not in data:
+                    self.sendJSON(400, {"error": "Missing required field: vin"})
+                    return
+                vehicle = master.getModuleByName("VehiclePriority")
+                if not vehicle:
+                    self.sendJSON(503, {"error": "Vehicle control is unavailable"})
+                    return
+                try:
+                    result = vehicle.checkVehicleCharging(
+                        data["vin"], action=data.get("action", "check"),
+                        soc=data.get("soc"), chargeLimit=data.get("chargeLimit"),
+                        telemetryAge=data.get("telemetryAge"),
+                        supervise=data.get("supervise", False),
+                    )
+                except ValueError as exc:
+                    self.sendJSON(400, {"error": str(exc)})
+                except RuntimeError as exc:
+                    self.sendJSON(503, {"error": str(exc)})
+                else:
+                    logger.info(
+                        "Charging watchdog action=%s telemetry=%s result=%s",
+                        data.get("action", "check"),
+                        json.dumps({key: data.get(key) for key in ("soc", "chargeLimit", "telemetryAge")}),
+                        json.dumps(result),
+                    )
+                    self.sendJSON(200, result)
+
             elif self.url.path == "/api/setVehicleChargeSchedule":
                 success, data, error_msg = APIValidator.validate_json(self.post_data)
                 if not success:
