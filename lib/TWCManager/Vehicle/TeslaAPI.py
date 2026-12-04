@@ -1910,6 +1910,17 @@ class CarApiVehicle:
                 )
                 return False
 
+            user_request = charge.get("user_charge_enable_request")
+            charge_request = charge.get("charge_enable_request")
+            if user_request is not None or charge_request is not None:
+                logger.info(
+                    "API charge provenance vin=%s user_charge_enable_request=%s "
+                    "charge_enable_request=%s",
+                    self.VIN,
+                    user_request,
+                    charge_request,
+                )
+
             try:
                 self.lat = drive["latitude"]
                 self.lon = drive["longitude"]

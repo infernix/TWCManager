@@ -1040,6 +1040,20 @@ class TeslaBLE:
         if not cs:
             logger.debug(f"BLE state charge: no chargeState in response for {vin}")
             return None
+        user_request = cs.get(
+            "userChargeEnableRequest", cs.get("user_charge_enable_request")
+        )
+        charge_request = cs.get(
+            "chargeEnableRequest", cs.get("charge_enable_request")
+        )
+        if user_request is not None or charge_request is not None:
+            logger.info(
+                "BLE charge provenance vin=%s userChargeEnableRequest=%s "
+                "chargeEnableRequest=%s",
+                vin,
+                user_request,
+                charge_request,
+            )
         return {
             "batteryLevel": cs.get("batteryLevel"),
             "chargeLimit": cs.get("chargeLimitSoc"),
@@ -1050,6 +1064,8 @@ class TeslaBLE:
             "phases": cs.get("chargerPhases"),
             "scheduledChargingPending": cs.get("scheduledChargingPending"),
             "timeToFullCharge": cs.get("timeToFullCharge"),
+            "userChargeEnableRequest": user_request,
+            "chargeEnableRequest": charge_request,
         }
 
     def get_location_state(self, vin):

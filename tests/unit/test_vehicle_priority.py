@@ -928,8 +928,10 @@ class TestManagedRunningSession:
         }
         master.config = {"config": {}}
         master.queueUrgentStop = Mock()
+        master.cancelScheduleStop = Mock()
         master.queue_background_task = Mock()
         master.cancelVehicleStop = Mock()
+        master.getModuleByName = Mock(return_value=None)
         controller = VehiclePriority(master)
         return controller, master, datetime(2026, 12, 4, 12, 0)
 
@@ -1030,7 +1032,7 @@ class TestManagedRunningSession:
         controller.observeManagedCharging(self.VIN, 6.0, monotonic=1111, wall=wall)
         assert master.queueUrgentStop.call_count == 2
 
-    def test_active_window_authorization_persists_after_window_end(self, enforcement):
+    def test_window_end_grace_then_stop(self, enforcement):
         controller, master, wall = enforcement
         self.set_schedule(master, "11:00", "13:00")
         self.sustain(controller, wall)
@@ -1040,6 +1042,83 @@ class TestManagedRunningSession:
             self.VIN, 6.0, monotonic=1040, wall=wall.replace(hour=14)
         )
         assert master.queueUrgentStop.call_count == 0
+
+        controller.observeManagedCharging(
+            self.VIN, 6.0, monotonic=1161, wall=wall.replace(hour=14)
+        )
+        assert master.queueUrgentStop.call_count == 1
+
+    def test_manual_override_permits_sustained_draw(self, enforcement):
+        import time
+
+        controller, master, wall = enforcement
+        master.settings["Vehicles"][self.VIN]["chargeNow"] = {
+            "expiresAt": time.time() + 3600
+        }
+
+        self.sustain(controller, wall)
+
+        master.queueUrgentStop.assert_not_called()
+
+    def test_charge_now_grant_starts_and_periodically_expires(self, enforcement):
+        controller, master, wall = enforcement
+
+        result = controller.setManagedChargeNow(self.VIN, True, 60)
+
+        assert result["enabled"] is True
+        assert "chargeNow" in master.settings["Vehicles"][self.VIN]
+        assert any(
+            call.args[0].get("cmd") == "charge"
+            and call.args[0].get("charge") is True
+            for call in master.queue_background_task.call_args_list
+        )
+        self.sustain(controller, wall)
+        master.queueUrgentStop.assert_not_called()
+
+        master.settings["Vehicles"][self.VIN]["chargeNow"]["expiresAt"] = 0
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1100, wall=wall)
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1131, wall=wall)
+        assert master.queueUrgentStop.call_count == 1
+
+    def test_charge_now_revoke_restores_enforcement(self, enforcement):
+        controller, master, wall = enforcement
+        controller.setManagedChargeNow(self.VIN, True, 60)
+
+        controller.setManagedChargeNow(self.VIN, False)
+
+        assert "chargeNow" not in master.settings["Vehicles"][self.VIN]
+        assert self.VIN not in controller._session_state
+        master.cancelScheduleStop.assert_called_with(self.VIN)
+        master.queueUrgentStop.assert_called_once_with(self.VIN, reason="manual")
+
+    def test_charge_now_allows_start_guard(self, enforcement):
+        controller, master, wall = enforcement
+        assert controller.managedScheduleBlocksStart(self.VIN, wall) is True
+
+        controller.setManagedChargeNow(self.VIN, True, 60)
+
+        assert controller.managedScheduleBlocksStart(self.VIN, wall) is False
+
+    def test_charge_now_duration_and_type_validation(self, enforcement):
+        controller, master, wall = enforcement
+
+        with pytest.raises(ValueError):
+            controller.setManagedChargeNow(self.VIN, True, 0)
+        with pytest.raises(ValueError):
+            controller.setManagedChargeNow(self.VIN, True, 721)
+        with pytest.raises(ValueError):
+            controller.setManagedChargeNow(self.VIN, "yes", 60)
+
+    def test_unconfirmed_tomorrow_does_not_stop_active_window(self, enforcement):
+        controller, master, wall = enforcement
+        self.set_schedule(master, "11:00", "13:00")
+        master.settings["Vehicles"][self.VIN][
+            "managedChargeSchedulesUnconfirmed"
+        ] = True
+
+        self.sustain(controller, wall)
+
+        master.queueUrgentStop.assert_not_called()
 
     def test_disabling_scheduling_clears_obligation(self, enforcement):
         controller, master, wall = enforcement

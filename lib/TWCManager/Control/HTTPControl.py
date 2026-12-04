@@ -1096,6 +1096,43 @@ def CreateHTTPHandlerClass(master):
                 else:
                     self.sendJSON(200, result)
 
+            elif self.url.path == "/api/setVehicleChargeNow":
+                success, data, error_msg = APIValidator.validate_json(self.post_data)
+                if not success:
+                    self.sendJSON(400, {"error": error_msg})
+                    return
+
+                valid, missing = APIValidator.validate_required_fields(
+                    data, ["vin", "enabled"]
+                )
+                if not valid:
+                    self.sendJSON(
+                        400,
+                        {"error": f"Missing required fields: {', '.join(missing)}"},
+                    )
+                    return
+                if not isinstance(data["enabled"], bool):
+                    self.sendJSON(400, {"error": "enabled must be a boolean"})
+                    return
+
+                vehicle = master.getModuleByName("VehiclePriority")
+                if not vehicle:
+                    self.sendJSON(503, {"error": "Vehicle control is unavailable"})
+                    return
+
+                try:
+                    result = vehicle.setManagedChargeNow(
+                        data["vin"],
+                        data["enabled"],
+                        data.get("durationMinutes", 240),
+                    )
+                except ValueError as exc:
+                    self.sendJSON(400, {"error": str(exc)})
+                except RuntimeError as exc:
+                    self.sendJSON(503, {"error": str(exc)})
+                else:
+                    self.sendJSON(200, result)
+
             else:
                 # All other routes missed, return 404
                 self.send_response(404)

@@ -1204,3 +1204,32 @@ class TestChargeLimitDurability:
         )
         assert live[0] == 80
         assert writes == [50, 80]
+
+
+def test_managed_and_manual_stops_survive_heartbeat_cancel():
+    import queue
+    import threading
+    from TWCManager.TWCMaster import TWCMaster
+
+    master = TWCMaster.__new__(TWCMaster)
+    master.urgentStopTasks = {}
+    master.urgentStopQueue = queue.Queue()
+    master.backgroundTasksLock = threading.RLock()
+    master.chargingPriorityBlocksStart = Mock(return_value=False)
+
+    master.queueUrgentStop("VIN", reason="schedule")
+    scheduled = master.urgentStopTasks["VIN"]
+    master.cancelVehicleStop("VIN")
+    assert master.urgentStopTasks["VIN"] is scheduled
+
+    master.cancelScheduleStop("VIN")
+    assert "VIN" not in master.urgentStopTasks
+
+    master.queueUrgentStop("VIN", reason="manual")
+    manual = master.urgentStopTasks["VIN"]
+    master.cancelVehicleStop("VIN")
+    assert master.urgentStopTasks["VIN"] is manual
+
+    master.queueUrgentStop("OTHER")
+    master.cancelVehicleStop("OTHER")
+    assert "OTHER" not in master.urgentStopTasks

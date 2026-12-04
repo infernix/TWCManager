@@ -109,6 +109,11 @@ class TWCMaster:
         self.backgroundTaskSequence = 0
         self.urgentStopQueue = queue.Queue()
         self.urgentStopTasks = {}
+        self.chargingPriorityLock = threading.RLock()
+        self.chargingPriorityHolds = {}
+        self.chargingPriorityRevoked = set()
+        self.chargingPriorityDispatch = threading.local()
+        self.chargingPrioritySelected = None
         self.chargeLimitLock = threading.Lock()
         self.stopTimeout = datetime.max
         self.lastChargeLimitApplied = 0
@@ -172,7 +177,138 @@ class TWCMaster:
         else:
             return 0
 
+    def setChargingPriority(self, vin):
+        if not isinstance(vin, str) or (vin != "equal" and vin not in self.settings.get("Vehicles", {})):
+            raise ValueError("Unknown charging priority")
+        with self.chargingPriorityLock:
+            if self.settings.get("chargingPriorityVIN") == vin:
+                return
+            self.settings["chargingPriorityVIN"] = vin
+            self.getBackgroundTasksLock()
+            try:
+                for key, task in list(self.urgentStopTasks.items()):
+                    if task.get("priorityOwned"):
+                        del self.urgentStopTasks[key]
+            finally:
+                self.releaseBackgroundTasksLock()
+            self.chargingPriorityHolds.clear()
+            self.chargingPriorityRevoked.clear()
+        self.queue_background_task({"cmd": "saveSettings"})
+
+    def priorityStopDispatchAllowed(self, vin):
+        task = getattr(self.chargingPriorityDispatch, "task", None)
+        if task is None or not task.get("priorityOwned"):
+            return True
+        self.updateChargingPriority()
+        with self.chargingPriorityLock:
+            state = self.chargingPriorityHolds.get(vin)
+            return state is not None and state["task"] is task
+
+
+
+    def updateChargingPriority(self):
+        """Allocate by live consumption only; scheduling guards starts elsewhere."""
+        priority = self.settings.get("chargingPriorityVIN", "equal")
+        now = time.monotonic()
+        with self.chargingPriorityLock:
+            slaves = [s for s in self.getSlaveTWCs()
+                      if s._electrical_offer_eligible()
+                      and s._vehicle_identity_verified_for_api_control()
+                      and s.chargingMeasurementVIN == s.currentVIN]
+            preferred = next((s for s in slaves
+                              if s.currentVIN == priority and s.reportedAmpsActual >= 1), None)
+            self.chargingPrioritySelected = preferred.currentVIN if preferred else None
+            held = {s.currentVIN: s for s in slaves
+                    if preferred is not None and s is not preferred}
+            for vin in list(self.chargingPriorityHolds):
+                if vin not in held:
+                    state = self.chargingPriorityHolds.pop(vin)
+                    self.getBackgroundTasksLock()
+                    try:
+                        if self.urgentStopTasks.get(vin) is state["task"]:
+                            self.urgentStopTasks.pop(vin, None)
+                    finally:
+                        self.releaseBackgroundTasksLock()
+            for vin, slave in held.items():
+                state = self.chargingPriorityHolds.get(vin)
+                identity = (bytes(slave.TWCID), slave.vehicleIdentityVerified,
+                            slave.vehicleIdentityEpoch)
+                if state is None or state["identity"] != identity:
+                    state = {"identity": identity, "slave": slave, "task": None,
+                             "stopped": None, "zeroSince": None, "proven": False,
+                             "retryAt": 0, "sample": None}
+                    self.chargingPriorityHolds[vin] = state
+                state["sample"] = slave.chargingHeartbeatMonotonic
+                # Idle cars consume nothing: no stop/readback or reserved amps.
+                # Stop only a lower-priority car actually competing for power.
+                if slave.reportedAmpsActual >= 1 and now >= state["retryAt"] and not self.isVehicleStopPending(vin):
+                    self.delete_background_task_by_key({"cmd": "setChargeRate", "vin": vin})
+                    self.delete_background_task({"cmd": "charge", "charge": True, "vin": vin})
+                    self.queueUrgentStop(vin, priorityOwned=True)
+                    state["task"] = self.urgentStopTasks.get(vin)
+                    state["retryAt"] = now + 30
+
+    def chargingPriorityStopResult(self, task, success):
+        with self.chargingPriorityLock:
+            state = self.chargingPriorityHolds.get(task.get("vin"))
+            if success:
+                self.chargingPriorityRevoked.discard(task.get("vin"))
+            if state is not None and state["task"] is task:
+                state["stopped"] = time.monotonic() if success else None
+                state["zeroSince"] = None
+                state["proven"] = False
+
+    def chargingPriorityBlocksStart(self, vin=None):
+        self.updateChargingPriority()
+        with self.chargingPriorityLock:
+            return bool(self.chargingPriorityHolds or self.chargingPriorityRevoked) if vin is None else (
+                vin in self.chargingPriorityHolds or vin in self.chargingPriorityRevoked)
+
+    def chargingPriorityReservation(self, slave):
+        # Live consumption, never an idle pilot or an unused offer, reduces
+        # another charging car's available electrical headroom.
+        return max(0, slave.reportedAmpsActual)
+
+    def chargingPriorityTarget(self, slave, requested):
+        self.updateChargingPriority()
+        with self.chargingPriorityLock:
+            if (slave.currentVIN in self.chargingPriorityHolds
+                    or slave.currentVIN in self.chargingPriorityRevoked):
+                return 0
+            active = [s for s in self.getSlaveTWCs()
+                      if s._electrical_offer_eligible() and s.reportedAmpsActual >= 1
+                      and s.currentVIN not in self.chargingPriorityHolds]
+            if slave in active:
+                return self.getMaxAmpsToDivideAmongSlaves() / len(active)
+            return requested
+
+    def getChargingPriorityStatus(self):
+        self.updateChargingPriority()
+        with self.chargingPriorityLock:
+            vehicle = self.getModuleByName("VehiclePriority")
+            preferred = next((s for s in self.getSlaveTWCs()
+                              if s.currentVIN == self.settings.get("chargingPriorityVIN")), None)
+            eligible = bool(preferred is not None and preferred._electrical_offer_eligible()
+                            and preferred.reportedAmpsActual >= 1)
+            return {"vin": self.settings.get("chargingPriorityVIN", "equal"),
+                    "mode": "equal" if self.settings.get("chargingPriorityVIN", "equal") == "equal" else "exclusive",
+                    "selectedVIN": self.chargingPrioritySelected,
+                    "eligible": eligible,
+                    "eligibilityReason": "actively_charging" if eligible else "idle_or_unverified",
+                    "held": {
+                vin: {"stopSucceeded": state["stopped"] is not None,
+                      "stopPending": self.isVehicleStopPending(vin),
+                      "zeroConfirmed": state["proven"],
+                      "currentAmps": state["slave"].reportedAmpsActual,
+                      "heartbeatAge": max(0, time.monotonic() - state["sample"])
+                      if state["sample"] is not None else None,
+                      "zeroSeconds": max(0, (state["sample"] or 0) - state["zeroSince"])
+                      if state["zeroSince"] is not None else 0}
+                for vin, state in self.chargingPriorityHolds.items()}}
+
     def cancelStopCarsCharging(self, vin=None):
+        if self.chargingPriorityBlocksStart(vin):
+            return
         self.delete_background_task({"cmd": "charge", "charge": False, "vin": vin})
         self.cancelVehicleStop(vin)
 
@@ -394,12 +530,21 @@ class TWCMaster:
     def _urgent_stop_key(vin):
         return vin or "*"
 
-    def queueUrgentStop(self, vin=None):
+    def queueUrgentStop(self, vin=None, priorityOwned=False, reason=None):
         key = self._urgent_stop_key(vin)
         task = {"cmd": "charge", "charge": False, "vin": vin}
+        if priorityOwned:
+            task["priorityOwned"] = True
+        if reason:
+            task["reason"] = reason
         self.getBackgroundTasksLock()
         try:
-            if key in self.urgentStopTasks:
+            existing = self.urgentStopTasks.get(key)
+            if existing is not None:
+                if not priorityOwned:
+                    existing.pop("priorityOwned", None)
+                if reason and not existing.get("reason"):
+                    existing["reason"] = reason
                 return
             self.urgentStopTasks[key] = task
         finally:
@@ -410,6 +555,8 @@ class TWCMaster:
         while True:
             task = self.urgentStopQueue.get()
             key = self._urgent_stop_key(task.get("vin"))
+            if task.get("priorityOwned"):
+                self.updateChargingPriority()
             self.getBackgroundTasksLock()
             try:
                 current = self.urgentStopTasks.get(key) is task
@@ -437,12 +584,32 @@ class TWCMaster:
         finally:
             self.releaseBackgroundTasksLock()
 
-    def cancelVehicleStop(self, vin=None):
+    def cancelVehicleStop(self, vin=None, reason=None):
+        key = self._urgent_stop_key(vin)
+        if self.chargingPriorityBlocksStart(vin):
+            return
+        self.getBackgroundTasksLock()
+        try:
+            for task_key in (key, "*"):
+                task = self.urgentStopTasks.get(task_key)
+                if task is None:
+                    continue
+                if task.get("reason") in ("schedule", "manual") and reason not in (
+                    "schedule",
+                    "manual",
+                ):
+                    continue
+                self.urgentStopTasks.pop(task_key, None)
+        finally:
+            self.releaseBackgroundTasksLock()
+
+    def cancelScheduleStop(self, vin=None):
         key = self._urgent_stop_key(vin)
         self.getBackgroundTasksLock()
         try:
-            self.urgentStopTasks.pop(key, None)
-            self.urgentStopTasks.pop("*", None)
+            task = self.urgentStopTasks.get(key)
+            if task is not None and task.get("reason") == "schedule":
+                self.urgentStopTasks.pop(key, None)
         finally:
             self.releaseBackgroundTasksLock()
 
@@ -624,7 +791,13 @@ class TWCMaster:
 
         result = []
         for evses in by_vin.values():
-            if len(evses) == 1:
+            local = [evse for evse in evses if evse.isLocal]
+            if len(local) > 1:
+                # Conflicting VIN claims do not make two electrical loads one.
+                # Leave each physical connector accounted for; an API view
+                # cannot safely choose which connector it represents.
+                result.extend(local)
+            elif len(evses) == 1:
                 result.append(evses[0])
             else:
                 result.append(MergedEVSE(self, *evses))
@@ -659,7 +832,9 @@ class TWCMaster:
         # An API-only vehicle at home is not proof of a plugged-in load.
         if any(c["name"] == "Gen2TWCs" for c in controllers):
             evses = [e for e in evses if e.isLocal]
-        wants_power = [e for e in evses if e.wantsToCharge and not e.isReadOnly]
+        self.updateChargingPriority()
+        wants_power = [e for e in evses if e.wantsToCharge and not e.isReadOnly
+                       and e.currentVIN not in self.chargingPriorityHolds]
         # Unknown Gen2 connectors receive only leftover minimum capacity, never
         # a fair-share slice ahead of a physically known-present car.
         discovery = []
@@ -683,60 +858,79 @@ class TWCMaster:
         phases = cfg.get("numberOfPhases", 1)
         available_watts = self.getMaxAmpsToDivideAmongSlaves() * voltage * phases
 
-        # Per-controller remaining power budgets and EVSE counts
-        controller_budgets: dict = {}
-        controller_counts: dict = {}
-        for mod in controllers:
-            name = mod["name"]
-            controller_budgets[name] = mod["ref"].maxPower
-            controller_counts[name] = sum(
-                1 for e in wants_power if name in e.controllers
-            )
-
-        # Fair-share distribution — sort ascending by maxPower so the most
-        # constrained EVSEs are served first, reducing wasted capacity.
-        remaining_watts = available_watts
+        # Select a feasible set before dividing capacity. Dividing among every
+        # requester first can strand all cars below their minimum, or let the
+        # last car take capacity ahead of the existing stable priority order.
+        controller_budgets = {
+            mod["name"]: max(0, mod["ref"].maxPower) for mod in controllers
+        }
+        remaining_watts = max(0, available_watts)
+        selection_watts = remaining_watts
+        selection_budgets = controller_budgets.copy()
+        selected = []
+        minimum_watts = 0
+        controller_minima = {name: 0 for name in controller_budgets}
+        controller_counts = {name: 0 for name in controller_budgets}
         pending = sorted(
-            (e for e in wants_power if e not in discovery), key=lambda e: e.maxPower
-        ) + discovery
+            (e for e in wants_power if e not in discovery),
+            key=lambda e: (e.currentVIN != self.chargingPrioritySelected, e.maxPower)
+        )
+        for evse in pending:
+            minimum = evse.minPower
+            maximum = evse.maxPower
+            memberships = [name for name in evse.controllers if name in controller_budgets]
+            if (
+                maximum < minimum
+                or selection_watts < minimum
+                or any(selection_budgets[name] < minimum for name in memberships)
+            ):
+                evse.setTargetPower(0)
+                continue
+            selected.append((evse, minimum, maximum, memberships))
+            selection_watts -= minimum
+            minimum_watts += minimum
+            for name in memberships:
+                selection_budgets[name] -= minimum
+                controller_minima[name] += minimum
+                controller_counts[name] += 1
 
-        for index, evse in enumerate(pending):
-            if evse in discovery:
-                fair_share = min(remaining_watts, evse.minPower)
-            else:
-                fair_share = remaining_watts / (len(pending) - len(discovery) - index)
-
-            # Constrain by EVSE capacity
-            offer = min(fair_share, evse.maxPower)
-
-            # Constrain by controller budgets
-            for ctrl_name in evse.controllers:
-                count = controller_counts.get(ctrl_name, 0)
-                if count > 0 and ctrl_name in controller_budgets:
-                    if evse in discovery:
-                        offer = min(offer, controller_budgets[ctrl_name])
-                    else:
-                        known_count = sum(
-                            1 for candidate in pending[index:]
-                            if candidate not in discovery and ctrl_name in candidate.controllers
-                        )
-                        offer = min(offer, controller_budgets[ctrl_name] / max(1, known_count))
-
-            # Enforce minimum: offer nothing rather than an unusably small amount
-            if 0 < offer < evse.minPower:
-                offer = 0
-
+        # Share the remaining capacity, but preserve every selected car's
+        # minimum in both the site budget and each controller it belongs to.
+        for index, (evse, minimum, maximum, memberships) in enumerate(selected):
+            minimum_watts -= minimum
+            offer = min(
+                maximum,
+                max(minimum, remaining_watts / (len(selected) - index)),
+                remaining_watts - minimum_watts,
+            )
+            for name in memberships:
+                controller_minima[name] -= minimum
+                offer = min(
+                    offer,
+                    max(minimum, controller_budgets[name] / controller_counts[name]),
+                    controller_budgets[name] - controller_minima[name],
+                )
             evse.setTargetPower(offer)
-
-            # Update accounting
             remaining_watts -= offer
-            for ctrl_name in evse.controllers:
-                if ctrl_name in controller_budgets:
-                    controller_budgets[ctrl_name] -= offer
-                if ctrl_name in controller_counts:
-                    controller_counts[ctrl_name] = max(
-                        0, controller_counts[ctrl_name] - 1
-                    )
+            for name in memberships:
+                controller_budgets[name] -= offer
+                controller_counts[name] -= 1
+
+        # Discovery never reduces a known-present car's allocation. It gets
+        # only a complete minimum from capacity left after the fair shares.
+        for evse in discovery:
+            minimum = evse.minPower
+            offer = min(remaining_watts, minimum, evse.maxPower)
+            for name in evse.controllers:
+                if name in controller_budgets:
+                    offer = min(offer, controller_budgets[name])
+            if offer < minimum:
+                offer = 0
+            evse.setTargetPower(offer)
+            remaining_watts -= offer
+            for name in evse.controllers:
+                if name in controller_budgets:
+                    controller_budgets[name] -= offer
 
         # Zero out EVSEs that don't want power
         for evse in evses:
@@ -848,6 +1042,7 @@ class TWCMaster:
             "maxAmpsToDivideAmongSlaves": "%.2f"
             % float(self.getMaxAmpsToDivideAmongSlaves()),
         }
+        data["chargingPriority"] = self.getChargingPriorityStatus()
         if self.settings.get("sendServerTime", "0") == 1:
             data["currentServerTime"] = datetime.now().strftime(
                 "%Y-%m-%d, %H:%M&nbsp;|&nbsp;"
@@ -1256,9 +1451,11 @@ class TWCMaster:
 
         # Step 2 - Send settings to other modules
         carapi = self.getModuleByName("TeslaAPI")
-        carapi.setCarApiBearerToken(self.settings.get("carApiBearerToken", ""))
-        carapi.setCarApiRefreshToken(self.settings.get("carApiRefreshToken", ""))
-        carapi.setCarApiTokenExpireTime(self.settings.get("carApiTokenExpireTime", ""))
+        carapi.restoreApiTokens(
+            self.settings.get("carApiBearerToken", ""),
+            self.settings.get("carApiRefreshToken", ""),
+            self.settings.get("carApiTokenExpireTime", 0),
+        )
 
         # We start with vehicles, but this should be templated in future for all modules to both remove the above logic,
         # and to push settings logic out to the individual modules
@@ -2105,6 +2302,8 @@ class TWCMaster:
             self.queue_background_task({"cmd": "saveSettings"})
 
     def startCarsCharging(self, vin=None):
+        if self.chargingPriorityBlocksStart(vin):
+            return
         # This function is the opposite functionality to the stopCarsCharging function
         # below
         self.stopTimeout = datetime.max

@@ -85,6 +85,7 @@ The following API endpoints exist:
 | setVehicleChargeSchedule | POST | Reconcile a vehicle to an authoritative set of enabled charging schedules |
 | clearVehicleChargeSchedule | POST | Remove all charging schedules from a vehicle |
 | setVehicleChargeScheduleMode | POST | Enable or disable TWCManager's charging-start guard |
+| setVehicleChargeNow | POST | Grant or revoke a time-limited per-VIN tariff bypass |
 
 ### Authoritative vehicle charging schedules
 
@@ -160,8 +161,21 @@ until measured current ceases and is not discharged by a later schedule installa
 A confirmed future window does not authorize charging: vehicles can draw briefly while
 waiting, so schedule presence is not proof of manual intent. Enforcement is disabled
 when managed scheduling is disabled or `respectVehicleSchedule` is false, and it cannot
-prevent draw while the physical VIN is unknown. Disabling managed scheduling is the
-current manual override.
+prevent draw while the physical VIN is unknown. An active window allows the session;
+if it ends while the car keeps drawing, a 120-second grace applies before the stop. An
+unauthorized draw gets a 30-second grace. Preconditioning is not stopped: fresh vehicle
+telemetry must report `Charging` before a stop is queued. Stop attempts use bounded
+backoff and are logged as an error if draw persists; they are not silently abandoned.
+
+`setVehicleChargeNow` accepts `vin`, `enabled`, and optional `durationMinutes` (1-720,
+default 240). Enabling grants a time-limited per-VIN tariff bypass without changing the
+in-car schedule set, clears any schedule-owned stop, and queues an immediate start when
+the car is connected. Disabling revokes the grant and queues an explicit stop for that
+VIN, even when the charger lacks a fresh VIN. The grant is persisted with an absolute
+expiry; expiry re-applies enforcement. There is no automatic manual-intent inference:
+an un-granted Tesla-app Start outside a window is stopped after the grace period.
+Disabling managed scheduling remains a global maintenance bypass and still clears
+schedules.
 
 #### Tesla Owner API fallback
 

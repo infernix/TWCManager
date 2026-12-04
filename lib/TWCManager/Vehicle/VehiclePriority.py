@@ -45,6 +45,7 @@ class VehiclePriority:
         self._session_lock = threading.RLock()
         self._session_state = {}
         self._watchdog_dispatch = threading.local()
+        self._supervised_charge_telemetry = {}
         # commandPolicy in config.json is a hard override. When it is not set
         # there, the policy is runtime-configurable from the Settings page and
         # persisted in settings.json.
@@ -57,6 +58,9 @@ class VehiclePriority:
                 )
                 policy = None
         self.configPolicy = policy
+    def enabled(self):
+        return True
+
 
     @property
     def commandPolicy(self):
@@ -111,6 +115,14 @@ class VehiclePriority:
 
     def managedScheduleBlocksStart(self, vin, now=None):
         """Enforce confirmed windows and persistent per-window watchdog holds."""
+        if self.master.chargingPriorityBlocksStart(vin) is True:
+            return True
+        with self._session_lock:
+            state = self._session_state.get(vin)
+            if state is not None and state.get("obligation"):
+                return True
+        if self._chargeNowActive(vin):
+            return False
         with self._schedule_lock:
             vehicle_settings = self.master.settings.get("Vehicles", {}).get(vin, {})
             if not vehicle_settings.get("managedChargeSchedulingEnabled", False):
@@ -180,27 +192,40 @@ class VehiclePriority:
 
         return None
 
+    def _chargeNowActive(self, vin, now=None):
+        settings = self.master.settings.get("Vehicles", {}).get(vin, {})
+        override = settings.get("chargeNow") or {}
+        expires_at = override.get("expiresAt") if isinstance(override, dict) else None
+        current = time.time() if now is None else now
+        return isinstance(expires_at, (int, float)) and expires_at > current
+
     def _sessionAuthorization(self, vin, wall_now=None):
         """Return the running-session authorization kind for a VIN.
 
-        Only a confirmed active window authorizes charging. A confirmed
-        future window does not: vehicles can draw briefly at plug-in even
-        while waiting, so schedule presence is not proof of manual intent.
-        Unconfirmed or absent schedules provide no authorization.
+        Only a confirmed active window or an explicit, unexpired chargeNow
+        grant authorizes charging. A future window does not: vehicles can
+        draw briefly at plug-in even while waiting. Unconfirmed or absent
+        schedules provide no authorization.
         """
         vehicle_settings = self.master.settings.get("Vehicles", {}).get(vin, {})
         if not vehicle_settings.get("managedChargeSchedulingEnabled", False):
             return "disabled"
         if not self.master.config.get("config", {}).get("respectVehicleSchedule", True):
             return "disabled"
-        if vehicle_settings.get("managedChargeSchedulesUnconfirmed", False):
-            return None
+        if self._chargeNowActive(vin):
+            return "manual"
         local_now = wall_now or datetime.now(self._scheduleTimezone())
         if local_now.tzinfo is not None:
             local_now = local_now.astimezone(self._scheduleTimezone()).replace(
                 tzinfo=None
             )
-        if self._activeManagedWindow(vin, local_now) is not None:
+        if (
+            self._activeManagedWindow(vin, local_now) is not None
+            or self._activeManagedWindow(
+                vin, local_now, schedules_key="desiredChargeSchedules"
+            )
+            is not None
+        ):
             return "window"
         return None
 
@@ -216,75 +241,156 @@ class VehiclePriority:
         now = time.monotonic() if monotonic is None else monotonic
         with self._session_lock:
             state = self._session_state.get(vin)
-            if state is None or now - state["last_seen"] > 60:
+            if state is None:
                 state = {
+                    "draw_since": None,
                     "authorized": None,
+                    "lost_kind": None,
+                    "lost_since": None,
                     "obligation": False,
                     "last_seen": now,
                     "zero_since": None,
-                    "draw_since": None,
                     "last_stop": 0.0,
                     "attempts": 0,
                     "alerted": False,
                 }
                 self._session_state[vin] = state
-            state["last_seen"] = now
-            if amps >= 1.0:
-                state["zero_since"] = None
-                if state["draw_since"] is None:
-                    state["draw_since"] = now
-                    state["authorized"] = None
-                if state["authorized"] is None and not state["obligation"]:
-                    # Ignore plug-in transients; only a sustained draw is a session.
-                    if now - state["draw_since"] >= 30:
-                        kind = self._sessionAuthorization(vin, wall)
-                        state["authorized"] = kind
-                        if kind == "disabled":
-                            return
-                        if kind == "window":
-                            logger.info(
-                                "Managed charging session for %s authorized (window)",
-                                vin,
-                            )
-                        else:
-                            state["obligation"] = True
-                            state["last_stop"] = now
-                            state["attempts"] = 1
-                            self.master.queueUrgentStop(vin)
-                            logger.warning(
-                                "Charging for %s persisted outside a confirmed window; "
-                                "stop queued",
-                                vin,
-                            )
-                if state["obligation"]:
-                    if now - state["last_stop"] >= 60 and state["attempts"] < 10:
-                        state["last_stop"] = now
-                        state["attempts"] += 1
-                        self.master.queueUrgentStop(vin)
-                        logger.warning(
-                            "Charging for %s still outside a confirmed window; "
-                            "stop queued (attempt %d)",
-                            vin,
-                            state["attempts"],
-                        )
-                    elif state["attempts"] >= 10 and not state["alerted"]:
-                        state["alerted"] = True
-                        logger.error(
-                            "Charging for %s did not stop after %d attempts; "
-                            "manual intervention required",
-                            vin,
-                            state["attempts"],
-                        )
-            else:
+            elif now - state["last_seen"] > 60:
+                # Missing heartbeat evidence is not continuity, but it must not
+                # erase an active stop obligation. Restart the timers only.
                 state["draw_since"] = None
+                state["zero_since"] = None
+            state["last_seen"] = now
+
+            if amps < 1.0:
+                state["draw_since"] = None
+                state["lost_since"] = None
+                state["lost_kind"] = None
                 if state["zero_since"] is None:
                     state["zero_since"] = now
                 if now - state["zero_since"] >= 30:
                     if state["obligation"]:
+                        self.master.cancelScheduleStop(vin)
                         logger.info(
                             "Managed charging stop confirmed for %s; session ended", vin
                         )
                     self._session_state.pop(vin, None)
+                return
+
+            state["zero_since"] = None
+            if state["draw_since"] is None:
+                state["draw_since"] = now
+                state["authorized"] = None
+                if state["lost_since"] is None:
+                    state["lost_kind"] = None
+
+            kind = self._sessionAuthorization(vin, wall)
+            if kind == "disabled":
+                if state["obligation"]:
+                    state["obligation"] = False
+                    state["attempts"] = 0
+                    self.master.cancelScheduleStop(vin)
+                    logger.info("Managed charging enforcement released for %s", vin)
+                state["authorized"] = "disabled"
+                state["draw_since"] = now
+                return
+
+            if kind in ("window", "manual"):
+                if state["authorized"] != kind:
+                    logger.info(
+                        "Managed charging session for %s authorized (%s)", vin, kind
+                    )
+                state["authorized"] = kind
+                state["lost_kind"] = None
+                state["lost_since"] = None
+                if state["obligation"]:
+                    state["obligation"] = False
+                    state["attempts"] = 0
+                    self.master.cancelScheduleStop(vin)
+                    logger.info(
+                        "Managed charging stop released for %s (%s active)", vin, kind
+                    )
+                return
+
+            if state["authorized"] in ("window", "manual"):
+                state["lost_kind"] = state["authorized"]
+                state["lost_since"] = now
+                state["authorized"] = None
+                logger.info(
+                    "Managed charging authorization ended for %s (%s); grace before stop",
+                    vin,
+                    state["lost_kind"],
+                )
+
+            grace = 120 if state["lost_kind"] == "window" else 30
+            start = (
+                state["lost_since"]
+                if state["lost_since"] is not None
+                else state["draw_since"]
+            )
+            if now - start < grace:
+                return
+
+            charging_state, synced_at = self._vehicle_charging_state(vin)
+            if (
+                synced_at is not None
+                and time.time() - synced_at <= 120
+                and charging_state is not None
+                and str(charging_state).lower() not in ("charging", "starting")
+            ):
+                logger.info(
+                    "Managed charging skip for %s: vehicle state %s is not charging",
+                    vin,
+                    charging_state,
+                )
+                return
+
+            if not state["obligation"]:
+                state["obligation"] = True
+                state["last_stop"] = now
+                state["attempts"] = 1
+                self.master.queueUrgentStop(vin, reason="schedule")
+                logger.warning(
+                    "Charging for %s persisted outside a confirmed window; stop queued",
+                    vin,
+                )
+                return
+
+            delay = (
+                300 if state["attempts"] >= 10 else min(300, 20 * state["attempts"])
+            )
+            if now - state["last_stop"] >= delay:
+                state["last_stop"] = now
+                state["attempts"] += 1
+                self.master.queueUrgentStop(vin, reason="schedule")
+                logger.warning(
+                    "Charging for %s still outside a confirmed window; stop queued (attempt %d)",
+                    vin,
+                    state["attempts"],
+                )
+            if state["attempts"] >= 10 and not state["alerted"]:
+                state["alerted"] = True
+                logger.error(
+                    "Charging for %s did not stop after %d attempts; manual intervention required",
+                    vin,
+                    state["attempts"],
+                )
+
+    def _vehicle_charging_state(self, vin):
+        api = self.master.getModuleByName("TeslaAPI")
+        if api is None:
+            return None, None
+        try:
+            vehicles = api.getCarApiVehicles()
+        except Exception:
+            return None, None
+        for vehicle in vehicles:
+            if getattr(vehicle, "VIN", None) == vin:
+                return (
+                    getattr(vehicle, "chargingState", None),
+                    getattr(vehicle, "syncTimestamp", None),
+                )
+        return None, None
 
     def _getVehicleSettings(self, vin):
         vehicles = self.master.settings.get("Vehicles", {})
@@ -315,6 +421,40 @@ class VehiclePriority:
         if self.master.lastSaveFailed:
             raise RuntimeError("Charging supervisor state could not be persisted")
 
+    def _readSupervisedChargeTelemetry(self, vin, window):
+        """Reuse only bounded, complete observations from direct vehicle reads."""
+        cached = self._supervised_charge_telemetry.get(vin)
+        if cached is not None:
+            cached_window, observed_at, soc, limit = cached
+            age = time.monotonic() - observed_at
+            if cached_window == window and 0 <= age <= 900:
+                return {"soc": soc, "chargeLimit": limit, "telemetryAge": age}
+            self._supervised_charge_telemetry.pop(vin, None)
+        ble = self.master.getModuleByName("TeslaBLE")
+        if ble is None:
+            return None
+        started = time.monotonic()
+        try:
+            state = ble.get_charge_state(vin)
+        except Exception as exc:
+            logger.warning("Supervised charge telemetry read failed for %s: %s",
+                           vin, type(exc).__name__)
+            return None
+        if not isinstance(state, dict):
+            return None
+        soc, limit = state.get("batteryLevel"), state.get("chargeLimit")
+        if any(isinstance(value, bool) or not isinstance(value, (int, float))
+               or not math.isfinite(value) or not 0 <= value <= 100
+               for value in (soc, limit)):
+            return None
+        # The direct vehicle query is the observation, not an MQTT publish or
+        # an update_charge() success that may retain old individual fields.
+        age = time.monotonic() - started
+        if not 0 <= age <= 900:
+            return None
+        self._supervised_charge_telemetry[vin] = (window, started, soc, limit)
+        return {"soc": soc, "chargeLimit": limit, "telemetryAge": age}
+
     def checkVehicleCharging(self, vin, action="check", soc=None, chargeLimit=None,
                              telemetryAge=None, supervise=False):
         """HA owns retry timing/budgets; this boundary owns physical safety only."""
@@ -330,6 +470,7 @@ class VehiclePriority:
             if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
                                       or not math.isfinite(value) or not 0 <= value <= maximum):
                 raise ValueError(f"{name} must be a non-negative finite number or null")
+        telemetry_received = time.monotonic()
         with self._schedule_lock:
             window = self._activeManagedWindow(vin)
             desired_window = self._activeManagedWindow(
@@ -352,20 +493,67 @@ class VehiclePriority:
                 self._saveChargingSupervisor()
             data = {"vin": vin, "window": window, "date": None, "start": None,
                     "end": None, "currentAmps": None, "heartbeatAge": None,
-                    "sustainedSeconds": None, "powerReady": False}
+                    "sustainedSeconds": None, "powerReady": False, "telemetry": None}
             if window:
                 data["date"], clocks = window.split("T")
                 data["start"], data["end"] = clocks.split("/")
 
             def result(status, detail):
+                if data["telemetry"] is not None:
+                    data["telemetry"]["telemetryAge"] = telemetryAge + time.monotonic() - telemetry_received
                 return dict(data, status=status, detail=detail)
 
-            if window and (unconfirmed or self._activeManagedWindow(vin) is None):
-                return result("schedule_unconfirmed", "Intended managed window is not confirmed on the vehicle")
+            needs_confirmation = bool(window and (
+                unconfirmed or self._activeManagedWindow(vin) is None))
+            data['scheduleConfirmed'] = bool(window and not needs_confirmation)
             if window is None:
                 return result("outside_window", "No confirmed active managed window")
             if supervisor.get("pausedDate") == data["date"]:
                 return result("paused", "Automatic starts paused for this window")
+            try:
+                self._requireHomeChargerConnection(vin)
+            except RuntimeError:
+                return result("unverified", "Fresh physical VIN identity is unavailable")
+            if (soc is None or chargeLimit is None or telemetryAge is None or telemetryAge > 900):
+                if supervise and action in ("check", "recover"):
+                    telemetry = self._readSupervisedChargeTelemetry(vin, window)
+                    if telemetry is not None:
+                        soc, chargeLimit, telemetryAge = (telemetry["soc"],
+                            telemetry["chargeLimit"], telemetry["telemetryAge"])
+                        telemetry_received = time.monotonic()
+            if soc is not None and chargeLimit is not None and telemetryAge is not None:
+                telemetryAge += time.monotonic() - telemetry_received
+                telemetry_received = time.monotonic()
+                if telemetryAge <= 900:
+                    data["telemetry"] = {"soc": soc, "chargeLimit": chargeLimit,
+                                         "telemetryAge": telemetryAge}
+                    self._supervised_charge_telemetry[vin] = (
+                        window, telemetry_received - telemetryAge, soc, chargeLimit)
+            if needs_confirmation:
+                if data['telemetry'] is None:
+                    return result('unverified', 'Fresh SOC and charge limit telemetry is required; intended schedule is unconfirmed')
+                if soc >= chargeLimit:
+                    return result('target_reached', 'Vehicle has reached its existing charge limit; intended schedule remains unconfirmed')
+                if action != 'recover' or not supervisor.get('enabled'):
+                    return result('schedule_unconfirmed', 'Intended managed window is not confirmed on the vehicle')
+                # This is a single HA-budgeted recovery, never an autonomous retry.
+                # Reconciliation retains the physical-identity checks at every I/O.
+                intended = list(vehicle_settings.get('desiredChargeSchedules', {}).values())
+                if not intended:
+                    return result('schedule_unconfirmed', 'No persistent intended schedule is available')
+                try:
+                    self.setManagedChargeSchedules(vin, intended)
+                except RuntimeError:
+                    return result('schedule_unconfirmed', 'Budgeted schedule reconciliation could not confirm the intended window')
+                data['scheduleConfirmed'] = True
+            if telemetryAge is not None:
+                telemetryAge += time.monotonic() - telemetry_received
+                telemetry_received = time.monotonic()
+                if telemetryAge > 900:
+                    data['telemetry'] = None
+            # A synchronous vehicle read can outlive identity or the window.
+            if self._activeManagedWindow(vin) != window:
+                return result("outside_window", "Managed window ended during telemetry read")
             try:
                 self._requireHomeChargerConnection(vin)
             except RuntimeError:
@@ -474,6 +662,69 @@ class VehiclePriority:
             "vin": vin,
             "enabled": enabled,
             "status": "updated" if changed else "unchanged",
+        }
+
+    def _clearStartSuppression(self, vin):
+        ble = self.master.getModuleByName("TeslaBLE")
+        if ble is not None:
+            suppression = getattr(ble, "_stopAskingToStartCharging", None)
+            if isinstance(suppression, dict):
+                suppression.pop(vin, None)
+        api = self.master.getModuleByName("TeslaAPI")
+        if api is not None:
+            try:
+                for vehicle in api.getCarApiVehicles():
+                    if getattr(vehicle, "VIN", None) == vin:
+                        vehicle.stopAskingToStartCharging = False
+            except Exception:
+                pass
+
+    def setManagedChargeNow(self, vin, enabled, duration_minutes=240):
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean")
+        if (
+            isinstance(duration_minutes, bool)
+            or not isinstance(duration_minutes, (int, float))
+            or not 0 < duration_minutes <= 720
+        ):
+            raise ValueError("durationMinutes must be between 1 and 720")
+        now = time.time()
+        with self._session_lock:
+            vehicle_settings = self._getVehicleSettings(vin)
+            if enabled:
+                expires_at = now + duration_minutes * 60
+                vehicle_settings["chargeNow"] = {
+                    "grantedAt": now,
+                    "expiresAt": expires_at,
+                }
+            else:
+                expires_at = None
+                vehicle_settings.pop("chargeNow", None)
+            self.master.settings.pop("chargeNowPolicyBackup", None)
+            self._session_state.pop(vin, None)
+            self.master.queue_background_task({"cmd": "saveSettings"})
+            self.master.cancelScheduleStop(vin)
+        if enabled:
+            self._clearStartSuppression(vin)
+            if self.master.getTWCbyVIN(vin) is not None:
+                self.master.queue_background_task(
+                    {"cmd": "charge", "charge": True, "vin": vin}
+                )
+        else:
+            # An explicit cancel is a user command: stop the named car even if
+            # the charger currently lacks a fresh VIN for it.
+            self.master.queueUrgentStop(vin, reason="manual")
+        logger.info(
+            "Charge-now %s for %s until %s",
+            "granted" if enabled else "revoked",
+            vin,
+            expires_at,
+        )
+        return {
+            "vin": vin,
+            "enabled": enabled,
+            "expiresAt": expires_at,
+            "status": "updated",
         }
 
     def _scheduleDiagnostics(self, vin, action, date=None, start=None, end=None):
@@ -631,8 +882,10 @@ class VehiclePriority:
                 end_time = self._normalizeScheduleTime(schedule["endTime"])
             except KeyError as exc:
                 raise ValueError(f"Missing schedule field: {exc.args[0]}") from exc
-            if schedule_day < today or schedule_day > today + timedelta(days=7):
-                raise ValueError("Schedule date must be within the next seven days")
+            active_intent = self._activeManagedWindow(vin, schedules_key='desiredChargeSchedules')
+            overnight_intent = f'{schedule_day.isoformat()}T{start_time}/{end_time}'
+            if (schedule_day < today and active_intent != overnight_intent) or schedule_day > today + timedelta(days=7):
+                raise ValueError('Schedule date must be within the next seven days or the active intended overnight window')
             if schedule_day in dates:
                 raise ValueError("Only one schedule per date is allowed")
             dates.add(schedule_day)
@@ -793,6 +1046,10 @@ class VehiclePriority:
                 }
             self._logSchedule(context, "confirm", "confirmed")
             vehicle_settings["managedChargeSchedules"] = managed
+            vehicle_settings['desiredChargeSchedules'] = {
+                day: {key: value for key, value in schedule.items() if key != 'id'}
+                for day, schedule in managed.items()
+            }
             vehicle_settings["managedChargeSchedulesUnconfirmed"] = False
             self.master.queue_background_task({"cmd": "saveSettings"})
             return {
@@ -808,6 +1065,24 @@ class VehiclePriority:
             scheduling_was_enabled = vehicle_settings.get(
                 "managedChargeSchedulingEnabled", False
             )
+            # Pin active intent even when command authority/readback is unavailable.
+            # A later tomorrow-only optimization must not erase today's open plan.
+            active_intent = self._activeManagedWindow(vin, schedules_key='desiredChargeSchedules')
+            if active_intent:
+                active_date, clocks = active_intent.split('T')
+                active_start, active_end = clocks.split('/')
+                active_day = datetime.strptime(active_date, '%Y-%m-%d').date()
+                pinned = next((item for item in desired if item['date'] == active_day), None)
+                if pinned is None:
+                    pinned = {'date': active_day, 'vehicle': dict(desired[0]['vehicle'])}
+                    pinned['vehicle']['id'] = int(time.time()) + len(desired)
+                    desired.insert(0, pinned)
+                pinned['startTime'], pinned['endTime'] = active_start, active_end
+                pinned['vehicle'].update(
+                    daysOfWeek=1 << ((active_day.weekday() + 1) % 7),
+                    startTime=sum(int(part) * factor for part, factor in zip(active_start.split(':'), (60, 1))),
+                    endTime=sum(int(part) * factor for part, factor in zip(active_end.split(':'), (60, 1))),
+                )
             vehicle_settings["desiredChargeSchedules"] = {
                 item["date"].isoformat(): {
                     "date": item["date"].isoformat(),
@@ -817,7 +1092,12 @@ class VehiclePriority:
                 for item in desired
             }
             vehicle_settings["managedChargeSchedulingEnabled"] = True
-            self.master.queue_background_task({"cmd": "saveSettings"})
+            confirmed = vehicle_settings.get('managedChargeSchedules', {})
+            if any(confirmed.get(day, {}).get(key) != value
+                   for day, schedule in vehicle_settings['desiredChargeSchedules'].items()
+                   for key, value in schedule.items()) or set(confirmed) != set(vehicle_settings['desiredChargeSchedules']):
+                vehicle_settings['managedChargeSchedulesUnconfirmed'] = True
+            self._saveChargingSupervisor()
             return self._scheduleOperation(
                 vin, "setManagedChargeSchedules", reconcile, context
             )
@@ -916,6 +1196,13 @@ class VehiclePriority:
 
     def __getattr__(self, name):
         def method(*args, **kwargs):
+            start_vin = (args[0].get("vin") if name == "car_api_charge" and args
+                         and isinstance(args[0], dict) and args[0].get("charge") is True
+                         else args[0] if name == "startCharging" and args else None)
+            if ((name == "startCharging" or name == "car_api_charge" and args
+                 and isinstance(args[0], dict) and args[0].get("charge") is True)
+                    and self.master.chargingPriorityBlocksStart(start_vin) is True):
+                return False
             ret = False
             priority = 100
             module_name = None
