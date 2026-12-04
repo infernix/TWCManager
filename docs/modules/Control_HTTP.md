@@ -152,14 +152,16 @@ are enabled, TWCManager does not issue charging-start commands outside the manag
 window, including when no valid window exists. Disabling the guard does not delete
 vehicle schedules; use the clear endpoint separately.
 
-Running-session enforcement samples the confirmed schedule set when a verified vehicle
-starts drawing current. A confirmed active window permits the session; any confirmed
-window that has not yet ended is treated as an explicit manual override, because the
-vehicle should be waiting for it. If no schedule is confirmed, TWCManager queues a
-targeted urgent stop and the planner installs the window; the stop obligation persists
+Running-session enforcement observes a verified vehicle's measured current. A draw must
+persist for 30 seconds before it is treated as a charging session, so normal plug-in
+transients are ignored. A confirmed active window permits the session; any other
+sustained draw is stopped via a targeted urgent stop, and the stop obligation persists
 until measured current ceases and is not discharged by a later schedule installation.
-Enforcement is disabled when managed scheduling is disabled or `respectVehicleSchedule`
-is false, and it cannot prevent draw while the physical VIN is unknown.
+A confirmed future window does not authorize charging: vehicles can draw briefly while
+waiting, so schedule presence is not proof of manual intent. Enforcement is disabled
+when managed scheduling is disabled or `respectVehicleSchedule` is false, and it cannot
+prevent draw while the physical VIN is unknown. Disabling managed scheduling is the
+current manual override.
 
 #### Tesla Owner API fallback
 

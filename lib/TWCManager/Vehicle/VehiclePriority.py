@@ -183,11 +183,10 @@ class VehiclePriority:
     def _sessionAuthorization(self, vin, wall_now=None):
         """Return the running-session authorization kind for a VIN.
 
-        A confirmed active window permits the session as scheduled. Any
-        confirmed window that has not ended yet is treated as manual intent:
-        the vehicle should be waiting for it, so a draw indicates an override.
-        Unconfirmed or absent schedules provide no authorization and are
-        stopped until installation succeeds.
+        Only a confirmed active window authorizes charging. A confirmed
+        future window does not: vehicles can draw briefly at plug-in even
+        while waiting, so schedule presence is not proof of manual intent.
+        Unconfirmed or absent schedules provide no authorization.
         """
         vehicle_settings = self.master.settings.get("Vehicles", {}).get(vin, {})
         if not vehicle_settings.get("managedChargeSchedulingEnabled", False):
@@ -203,20 +202,6 @@ class VehiclePriority:
             )
         if self._activeManagedWindow(vin, local_now) is not None:
             return "window"
-        schedules = vehicle_settings.get("managedChargeSchedules", {})
-        for schedule in schedules.values():
-            try:
-                schedule_day = datetime.strptime(schedule["date"], "%Y-%m-%d").date()
-                start_clock = datetime.strptime(schedule["startTime"], "%H:%M").time()
-                end_clock = datetime.strptime(schedule["endTime"], "%H:%M").time()
-            except (KeyError, TypeError, ValueError):
-                continue
-            start_at = datetime.combine(schedule_day, start_clock)
-            end_at = datetime.combine(schedule_day, end_clock)
-            if end_at <= start_at:
-                end_at += timedelta(days=1)
-            if end_at > local_now:
-                return "manual"
         return None
 
     def observeManagedCharging(self, vin, amps, monotonic=None, wall=None):
@@ -237,6 +222,7 @@ class VehiclePriority:
                     "obligation": False,
                     "last_seen": now,
                     "zero_since": None,
+                    "draw_since": None,
                     "last_stop": 0.0,
                     "attempts": 0,
                     "alerted": False,
@@ -245,27 +231,31 @@ class VehiclePriority:
             state["last_seen"] = now
             if amps >= 1.0:
                 state["zero_since"] = None
+                if state["draw_since"] is None:
+                    state["draw_since"] = now
+                    state["authorized"] = None
                 if state["authorized"] is None and not state["obligation"]:
-                    kind = self._sessionAuthorization(vin, wall)
-                    state["authorized"] = kind
-                    if kind == "disabled":
-                        return
-                    if kind in ("window", "manual"):
-                        logger.info(
-                            "Managed charging session for %s authorized (%s)",
-                            vin,
-                            kind,
-                        )
-                    else:
-                        state["obligation"] = True
-                        state["last_stop"] = now
-                        state["attempts"] = 1
-                        self.master.queueUrgentStop(vin)
-                        logger.warning(
-                            "Charging for %s started without a confirmed schedule; "
-                            "stop queued while the window is installed",
-                            vin,
-                        )
+                    # Ignore plug-in transients; only a sustained draw is a session.
+                    if now - state["draw_since"] >= 30:
+                        kind = self._sessionAuthorization(vin, wall)
+                        state["authorized"] = kind
+                        if kind == "disabled":
+                            return
+                        if kind == "window":
+                            logger.info(
+                                "Managed charging session for %s authorized (window)",
+                                vin,
+                            )
+                        else:
+                            state["obligation"] = True
+                            state["last_stop"] = now
+                            state["attempts"] = 1
+                            self.master.queueUrgentStop(vin)
+                            logger.warning(
+                                "Charging for %s persisted outside a confirmed window; "
+                                "stop queued",
+                                vin,
+                            )
                 if state["obligation"]:
                     if now - state["last_stop"] >= 60 and state["attempts"] < 10:
                         state["last_stop"] = now
@@ -286,12 +276,14 @@ class VehiclePriority:
                             state["attempts"],
                         )
             else:
+                state["draw_since"] = None
                 if state["zero_since"] is None:
                     state["zero_since"] = now
-                if state["obligation"] and now - state["zero_since"] >= 30:
-                    logger.info(
-                        "Managed charging stop confirmed for %s; session ended", vin
-                    )
+                if now - state["zero_since"] >= 30:
+                    if state["obligation"]:
+                        logger.info(
+                            "Managed charging stop confirmed for %s; session ended", vin
+                        )
                     self._session_state.pop(vin, None)
 
     def _getVehicleSettings(self, vin):
