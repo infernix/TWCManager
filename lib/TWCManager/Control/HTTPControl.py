@@ -504,6 +504,24 @@ def CreateHTTPHandlerClass(master):
                     else:
                         self.sendJSON(200, data)
 
+            elif self.url.path == "/api/getVehicleChargeState":
+                query = urllib.parse.parse_qs(self.url.query)
+                vin = query.get("vin", [None])[0]
+                vehicle = master.getModuleByName("VehiclePriority")
+                if not vin:
+                    self.sendJSON(400, {"error": "vin query parameter is required"})
+                elif not vehicle:
+                    self.sendJSON(503, {"error": "Vehicle control is unavailable"})
+                else:
+                    try:
+                        data = vehicle.getVehicleChargeState(vin)
+                    except ValueError as exc:
+                        self.sendJSON(400, {"error": str(exc)})
+                    except RuntimeError as exc:
+                        self.sendJSON(503, {"error": str(exc)})
+                    else:
+                        self.sendJSON(200, data)
+
             else:
                 # All other routes missed, return 404
                 self.send_response(404)

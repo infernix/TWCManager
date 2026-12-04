@@ -244,6 +244,10 @@ class VehiclePriority:
             if state is None:
                 state = {
                     "draw_since": None,
+                    "draw_epoch": 0,
+                    "provenance_pending": False,
+                    "provenance_since": None,
+                    "provenance_checked": False,
                     "authorized": None,
                     "lost_kind": None,
                     "lost_since": None,
@@ -264,6 +268,8 @@ class VehiclePriority:
 
             if amps < 1.0:
                 state["draw_since"] = None
+                state["provenance_pending"] = False
+                state["provenance_since"] = None
                 state["lost_since"] = None
                 state["lost_kind"] = None
                 if state["zero_since"] is None:
@@ -280,6 +286,10 @@ class VehiclePriority:
             state["zero_since"] = None
             if state["draw_since"] is None:
                 state["draw_since"] = now
+                state["draw_epoch"] = state.get("draw_epoch", 0) + 1
+                state["provenance_pending"] = False
+                state["provenance_since"] = None
+                state["provenance_checked"] = False
                 state["authorized"] = None
                 if state["lost_since"] is None:
                     state["lost_kind"] = None
@@ -321,6 +331,23 @@ class VehiclePriority:
                     vin,
                     state["lost_kind"],
                 )
+
+            if (
+                not state["provenance_pending"]
+                and not state["provenance_checked"]
+                and not state["obligation"]
+                and state["lost_since"] is None
+            ):
+                state["provenance_pending"] = True
+                state["provenance_checked"] = True
+                state["provenance_since"] = now
+                self._startProvenanceRead(vin, state["draw_epoch"])
+            if state["provenance_pending"]:
+                if now - state["provenance_since"] < 15:
+                    return
+                state["provenance_pending"] = False
+            if state["authorized"] in ("manual", "app"):
+                return
 
             grace = 120 if state["lost_kind"] == "window" else 30
             start = (
@@ -374,6 +401,60 @@ class VehiclePriority:
                     "Charging for %s did not stop after %d attempts; manual intervention required",
                     vin,
                     state["attempts"],
+                )
+
+    def _startProvenanceRead(self, vin, epoch):
+        def run():
+            charge_state = None
+            try:
+                ble = self.master.getModuleByName("TeslaBLE")
+                if ble is not None:
+                    charge_state = ble.get_charge_state(vin)
+            except Exception as exc:
+                logger.warning(
+                    "App-start provenance read failed for %s: %s",
+                    vin,
+                    type(exc).__name__,
+                )
+            self._applyProvenance(vin, charge_state, epoch)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _applyProvenance(self, vin, charge_state, epoch):
+        with self._session_lock:
+            state = self._session_state.get(vin)
+            if (
+                state is None
+                or state.get("draw_epoch") != epoch
+                or not state.get("provenance_pending")
+            ):
+                return
+            state["provenance_pending"] = False
+            if not isinstance(charge_state, dict):
+                return
+            user_request = charge_state.get("userChargeEnableRequest")
+            charging = str(charge_state.get("chargingState", "")).lower() in (
+                "charging",
+                "starting",
+            )
+            if user_request is True and charging:
+                state["authorized"] = "app"
+                state["lost_kind"] = None
+                state["lost_since"] = None
+                state["obligation"] = False
+                self.master.cancelScheduleStop(vin)
+                self._clearStartSuppression(vin)
+                self.master.queue_background_task(
+                    {"cmd": "setChargeRate", "charge_rate": 6, "vehicle": vin}
+                )
+                logger.info(
+                    "Managed charging session for %s authorized (app start)", vin
+                )
+            else:
+                logger.info(
+                    "Managed charging session for %s has no app-start request (user=%s)",
+                    vin,
+                    user_request,
                 )
 
     def _vehicle_charging_state(self, vin):
@@ -1193,6 +1274,16 @@ class VehiclePriority:
             return self._scheduleOperation(
                 vin, "getManagedChargeScheduleState", read_state, context
             )
+
+    def getVehicleChargeState(self, vin):
+        self._getVehicleSettings(vin)
+        ble = self.master.getModuleByName("TeslaBLE")
+        if ble is None:
+            raise RuntimeError("Tesla BLE is unavailable")
+        state = ble.get_charge_state(vin)
+        if state is None:
+            raise RuntimeError("Vehicle charge state could not be read")
+        return {"vin": vin, "state": state}
 
     def __getattr__(self, name):
         def method(*args, **kwargs):

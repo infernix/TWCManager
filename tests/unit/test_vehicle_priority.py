@@ -933,6 +933,9 @@ class TestManagedRunningSession:
         master.cancelVehicleStop = Mock()
         master.getModuleByName = Mock(return_value=None)
         controller = VehiclePriority(master)
+        controller._startProvenanceRead = Mock(
+            side_effect=lambda vin, epoch: controller._applyProvenance(vin, None, epoch)
+        )
         return controller, master, datetime(2026, 12, 4, 12, 0)
 
     @staticmethod
@@ -1060,6 +1063,49 @@ class TestManagedRunningSession:
 
         master.queueUrgentStop.assert_not_called()
 
+    def test_app_start_provenance_authorizes_session(self, enforcement):
+        controller, master, wall = enforcement
+        controller._startProvenanceRead = Mock(
+            side_effect=lambda vin, epoch: controller._applyProvenance(
+                vin,
+                {"userChargeEnableRequest": True, "chargingState": "Charging"},
+                epoch,
+            )
+        )
+
+        self.sustain(controller, wall)
+
+        master.queueUrgentStop.assert_not_called()
+        assert controller._session_state[self.VIN]["authorized"] == "app"
+
+    def test_app_start_false_provenance_stops(self, enforcement):
+        controller, master, wall = enforcement
+        controller._startProvenanceRead = Mock(
+            side_effect=lambda vin, epoch: controller._applyProvenance(
+                vin,
+                {"userChargeEnableRequest": False, "chargingState": "Charging"},
+                epoch,
+            )
+        )
+
+        self.sustain(controller, wall)
+
+        master.queueUrgentStop.assert_called_once_with(self.VIN, reason="schedule")
+
+    def test_stale_provenance_does_not_authorize(self, enforcement):
+        controller, master, wall = enforcement
+        controller._startProvenanceRead = Mock()
+
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1000, wall=wall)
+        epoch = controller._session_state[self.VIN]["draw_epoch"]
+        controller._applyProvenance(
+            self.VIN,
+            {"userChargeEnableRequest": True, "chargingState": "Charging"},
+            epoch + 1,
+        )
+
+        assert controller._session_state[self.VIN]["authorized"] is None
+
     def test_charge_now_grant_starts_and_periodically_expires(self, enforcement):
         controller, master, wall = enforcement
 
@@ -1108,6 +1154,21 @@ class TestManagedRunningSession:
             controller.setManagedChargeNow(self.VIN, True, 721)
         with pytest.raises(ValueError):
             controller.setManagedChargeNow(self.VIN, "yes", 60)
+
+    def test_get_vehicle_charge_state_returns_provenance(self, enforcement):
+        controller, master, wall = enforcement
+        ble = Mock()
+        ble.get_charge_state.return_value = {
+            "chargingState": "Charging",
+            "userChargeEnableRequest": True,
+            "chargeEnableRequest": True,
+        }
+        master.getModuleByName = Mock(return_value=ble)
+
+        result = controller.getVehicleChargeState(self.VIN)
+
+        assert result["state"]["userChargeEnableRequest"] is True
+        ble.get_charge_state.assert_called_once_with(self.VIN)
 
     def test_unconfirmed_tomorrow_does_not_stop_active_window(self, enforcement):
         controller, master, wall = enforcement
