@@ -829,6 +829,17 @@ class TWCSlave:
         self.reportedState = heartbeatData[0]
         self._handle_vehicle_presence_transition(vehicle_was_present)
         self._record_charging_measurement()
+        priority = self.master.getModuleByName("VehiclePriority")
+        if priority is not None and self._vehicle_identity_verified_for_api_control():
+            try:
+                priority.observeManagedCharging(
+                    self.currentVIN, self.reportedAmpsActual
+                )
+            except Exception:
+                logger.exception(
+                    "Managed charging session enforcement failed for %s",
+                    self.currentVIN,
+                )
         self.refreshingChargerLoadStatus()
 
         if self.reportedState == 0x02:

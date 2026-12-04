@@ -42,6 +42,8 @@ class VehiclePriority:
     def __init__(self, master):
         self.master = master
         self._schedule_lock = threading.RLock()
+        self._session_lock = threading.RLock()
+        self._session_state = {}
         self._watchdog_dispatch = threading.local()
         # commandPolicy in config.json is a hard override. When it is not set
         # there, the policy is runtime-configurable from the Settings page and
@@ -177,6 +179,120 @@ class VehiclePriority:
             self.master.queue_background_task({"cmd": "saveSettings"})
 
         return None
+
+    def _sessionAuthorization(self, vin, wall_now=None):
+        """Return the running-session authorization kind for a VIN.
+
+        A confirmed active window permits the session as scheduled. Any
+        confirmed window that has not ended yet is treated as manual intent:
+        the vehicle should be waiting for it, so a draw indicates an override.
+        Unconfirmed or absent schedules provide no authorization and are
+        stopped until installation succeeds.
+        """
+        vehicle_settings = self.master.settings.get("Vehicles", {}).get(vin, {})
+        if not vehicle_settings.get("managedChargeSchedulingEnabled", False):
+            return "disabled"
+        if not self.master.config.get("config", {}).get("respectVehicleSchedule", True):
+            return "disabled"
+        if vehicle_settings.get("managedChargeSchedulesUnconfirmed", False):
+            return None
+        local_now = wall_now or datetime.now(self._scheduleTimezone())
+        if local_now.tzinfo is not None:
+            local_now = local_now.astimezone(self._scheduleTimezone()).replace(
+                tzinfo=None
+            )
+        if self._activeManagedWindow(vin, local_now) is not None:
+            return "window"
+        schedules = vehicle_settings.get("managedChargeSchedules", {})
+        for schedule in schedules.values():
+            try:
+                schedule_day = datetime.strptime(schedule["date"], "%Y-%m-%d").date()
+                start_clock = datetime.strptime(schedule["startTime"], "%H:%M").time()
+                end_clock = datetime.strptime(schedule["endTime"], "%H:%M").time()
+            except (KeyError, TypeError, ValueError):
+                continue
+            start_at = datetime.combine(schedule_day, start_clock)
+            end_at = datetime.combine(schedule_day, end_clock)
+            if end_at <= start_at:
+                end_at += timedelta(days=1)
+            if end_at > local_now:
+                return "manual"
+        return None
+
+    def observeManagedCharging(self, vin, amps, monotonic=None, wall=None):
+        """Enforce managed windows on an already-running charging session.
+
+        Called from the charger heartbeat with the freshly verified VIN and
+        measured current. The authorization is sampled when a session starts;
+        a schedule installed later never discharges an active stop obligation.
+        """
+        if not vin:
+            return
+        now = time.monotonic() if monotonic is None else monotonic
+        with self._session_lock:
+            state = self._session_state.get(vin)
+            if state is None or now - state["last_seen"] > 60:
+                state = {
+                    "authorized": None,
+                    "obligation": False,
+                    "last_seen": now,
+                    "zero_since": None,
+                    "last_stop": 0.0,
+                    "attempts": 0,
+                    "alerted": False,
+                }
+                self._session_state[vin] = state
+            state["last_seen"] = now
+            if amps >= 1.0:
+                state["zero_since"] = None
+                if state["authorized"] is None and not state["obligation"]:
+                    kind = self._sessionAuthorization(vin, wall)
+                    state["authorized"] = kind
+                    if kind == "disabled":
+                        return
+                    if kind in ("window", "manual"):
+                        logger.info(
+                            "Managed charging session for %s authorized (%s)",
+                            vin,
+                            kind,
+                        )
+                    else:
+                        state["obligation"] = True
+                        state["last_stop"] = now
+                        state["attempts"] = 1
+                        self.master.queueUrgentStop(vin)
+                        logger.warning(
+                            "Charging for %s started without a confirmed schedule; "
+                            "stop queued while the window is installed",
+                            vin,
+                        )
+                if state["obligation"]:
+                    if now - state["last_stop"] >= 60 and state["attempts"] < 10:
+                        state["last_stop"] = now
+                        state["attempts"] += 1
+                        self.master.queueUrgentStop(vin)
+                        logger.warning(
+                            "Charging for %s still outside a confirmed window; "
+                            "stop queued (attempt %d)",
+                            vin,
+                            state["attempts"],
+                        )
+                    elif state["attempts"] >= 10 and not state["alerted"]:
+                        state["alerted"] = True
+                        logger.error(
+                            "Charging for %s did not stop after %d attempts; "
+                            "manual intervention required",
+                            vin,
+                            state["attempts"],
+                        )
+            else:
+                if state["zero_since"] is None:
+                    state["zero_since"] = now
+                if state["obligation"] and now - state["zero_since"] >= 30:
+                    logger.info(
+                        "Managed charging stop confirmed for %s; session ended", vin
+                    )
+                    self._session_state.pop(vin, None)
 
     def _getVehicleSettings(self, vin):
         vehicles = self.master.settings.get("Vehicles", {})
@@ -358,6 +474,10 @@ class VehiclePriority:
             vehicle_settings["managedChargeSchedulingEnabled"] = enabled
             if changed:
                 self.master.queue_background_task({"cmd": "saveSettings"})
+        if not enabled:
+            with self._session_lock:
+                self._session_state.pop(vin, None)
+            self.master.cancelVehicleStop(vin)
         return {
             "vin": vin,
             "enabled": enabled,

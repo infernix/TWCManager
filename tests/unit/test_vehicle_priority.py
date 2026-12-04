@@ -860,3 +860,127 @@ def test_missing_confirmation_is_not_outside_window(charging_supervisor):
     assert snapshot["status"] == "outside_window"
     assert snapshot["window"] is None
     backend.car_api_charge.assert_not_called()
+
+
+class TestManagedRunningSession:
+    VIN = "TESTVIN"
+
+    @pytest.fixture
+    def enforcement(self):
+        from datetime import datetime
+        from TWCManager.Vehicle.VehiclePriority import VehiclePriority
+
+        master = Mock()
+        master.settings = {
+            "Vehicles": {
+                self.VIN: {
+                    "managedChargeSchedulingEnabled": True,
+                    "managedChargeSchedules": {},
+                    "managedChargeSchedulesUnconfirmed": False,
+                }
+            }
+        }
+        master.config = {"config": {}}
+        master.queueUrgentStop = Mock()
+        master.queue_background_task = Mock()
+        master.cancelVehicleStop = Mock()
+        controller = VehiclePriority(master)
+        return controller, master, datetime(2026, 12, 4, 12, 0)
+
+    @staticmethod
+    def schedule(date, start, end):
+        return {"date": date, "startTime": start, "endTime": end}
+
+    def set_schedule(self, master, start, end, date="2026-12-04"):
+        master.settings["Vehicles"][self.VIN]["managedChargeSchedules"] = {
+            date: self.schedule(date, start, end)
+        }
+
+    def test_draw_without_schedule_is_stopped(self, enforcement):
+        controller, master, wall = enforcement
+
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1000, wall=wall)
+
+        master.queueUrgentStop.assert_called_once_with(self.VIN)
+
+    def test_draw_with_future_schedule_is_manual(self, enforcement):
+        controller, master, wall = enforcement
+        self.set_schedule(master, "14:00", "15:00")
+
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1000, wall=wall)
+
+        master.queueUrgentStop.assert_not_called()
+
+    def test_draw_in_active_window_is_scheduled(self, enforcement):
+        controller, master, wall = enforcement
+        self.set_schedule(master, "11:00", "13:00")
+
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1000, wall=wall)
+
+        master.queueUrgentStop.assert_not_called()
+
+    def test_unconfirmed_schedule_is_stopped(self, enforcement):
+        controller, master, wall = enforcement
+        self.set_schedule(master, "14:00", "15:00")
+        master.settings["Vehicles"][self.VIN][
+            "managedChargeSchedulesUnconfirmed"
+        ] = True
+
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1000, wall=wall)
+
+        master.queueUrgentStop.assert_called_once_with(self.VIN)
+
+    def test_disabled_scheduling_is_not_enforced(self, enforcement):
+        controller, master, wall = enforcement
+        master.settings["Vehicles"][self.VIN][
+            "managedChargeSchedulingEnabled"
+        ] = False
+
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1000, wall=wall)
+
+        master.queueUrgentStop.assert_not_called()
+
+    def test_installed_schedule_does_not_clear_stop_obligation(self, enforcement):
+        controller, master, wall = enforcement
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1000, wall=wall)
+        assert master.queueUrgentStop.call_count == 1
+
+        self.set_schedule(master, "14:00", "15:00")
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1010, wall=wall)
+        assert master.queueUrgentStop.call_count == 1
+
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1070, wall=wall)
+        assert master.queueUrgentStop.call_count == 2
+
+    def test_obligation_clears_after_sustained_zero(self, enforcement):
+        controller, master, wall = enforcement
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1000, wall=wall)
+        controller.observeManagedCharging(self.VIN, 0.0, monotonic=1001, wall=wall)
+        controller.observeManagedCharging(self.VIN, 0.0, monotonic=1020, wall=wall)
+        assert self.VIN in controller._session_state
+
+        controller.observeManagedCharging(self.VIN, 0.0, monotonic=1032, wall=wall)
+        assert self.VIN not in controller._session_state
+
+        self.set_schedule(master, "14:00", "15:00")
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1040, wall=wall)
+        assert master.queueUrgentStop.call_count == 1
+
+    def test_active_window_authorization_persists_after_window_end(self, enforcement):
+        controller, master, wall = enforcement
+        self.set_schedule(master, "11:00", "13:00")
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1000, wall=wall)
+        assert master.queueUrgentStop.call_count == 0
+
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1010, wall=wall.replace(hour=14))
+        assert master.queueUrgentStop.call_count == 0
+
+    def test_disabling_scheduling_clears_obligation(self, enforcement):
+        controller, master, wall = enforcement
+        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1000, wall=wall)
+        assert self.VIN in controller._session_state
+
+        controller.setManagedChargeScheduleMode(self.VIN, False)
+
+        assert self.VIN not in controller._session_state
+        master.cancelVehicleStop.assert_called_once_with(self.VIN)
