@@ -12,6 +12,8 @@ import (
 	"github.com/teslamotors/vehicle-command/pkg/connector/inet"
 )
 
+const testVIN = "5YJ3E1EA1KF000002"
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
@@ -29,7 +31,7 @@ func TestWakeDoesNotAcceptStillOfflineVehicle(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = previous })
 	connection := &ownerConnection{
 		Connection: inet.NewConnection("123", "test-token", ownerHost, "test"),
-		vin:        "5YJ3E1EA1KF000002",
+		vin:        testVIN,
 	}
 	defer connection.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
