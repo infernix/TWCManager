@@ -45,6 +45,7 @@ class VehiclePriority:
         self._session_lock = threading.RLock()
         self._session_state = {}
         self._watchdog_dispatch = threading.local()
+        self._relaxed_schedule = threading.local()
         self._supervised_charge_telemetry = {}
         # commandPolicy in config.json is a hard override. When it is not set
         # there, the policy is runtime-configurable from the Settings page and
@@ -144,7 +145,10 @@ class VehiclePriority:
                     started = self._watchdog_dispatch.started
                     if (self._watchdog_dispatch.window != window
                             or self._watchdog_dispatch.telemetryAge + time.monotonic() - started > 900
-                            or not self._watchdogPowerReady(vin)):
+                            or not self._watchdogPowerReady(
+                                vin,
+                                getattr(self._watchdog_dispatch, "relaxed", False),
+                            )):
                         return True
                 if supervisor.get("enabled") and getattr(self._watchdog_dispatch, "vin", None) != vin:
                     return True
@@ -482,12 +486,74 @@ class VehiclePriority:
     def isSupervisedRecovery(self, vin):
         return getattr(self._watchdog_dispatch, "vin", None) == vin
 
-    def _watchdogPowerReady(self, vin):
-        try:
-            self._requireHomeChargerConnection(vin)
-        except RuntimeError:
-            return False
+    def _recoveryTWC(self, vin):
+        """Resolve a recovery connector, allowing a missing VIN by elimination."""
+        timeout = (
+            self.master.config.get("interfaces", {})
+            .get("RS485", {})
+            .get("slaveTimeout", 26)
+        )
+        tcws = self.master.getSlaveTWCs()
+
+        def usable(twc):
+            return (
+                twc._vehicle_present_for_api_control()
+                and 0 <= time.time() - twc.timeLastRx < timeout
+            )
+
+        seen = set()
+        for twc in tcws:
+            identity = getattr(twc, "currentVIN", None) or getattr(twc, "lastVIN", None)
+            if identity:
+                seen.add(identity)
+            if identity == vin and usable(twc):
+                return twc
+
+        known = set(self.master.settings.get("Vehicles", {}))
+        others = known - {vin}
+        if vin in seen or not others or not others <= seen:
+            return None
+        for twc in tcws:
+            if getattr(twc, "currentVIN", None) or getattr(twc, "lastVIN", None):
+                continue
+            if usable(twc):
+                return twc
+        return None
+
+    def _recoveryIdentityMatches(self, vin):
+        """A recovery start may use the charger VIN plus a fresh heartbeat.
+
+        Schedule writes still require full vehicleIdentityVerified. A car that
+        is asleep can display no VIN at all, which otherwise deadlocks recovery
+        inside an active window. In a two-car setup, a missing VIN on the only
+        unaccounted connector is attributable to the other configured car.
+        """
+        return self._recoveryTWC(vin) is not None
+
+    def _isDrawing(self, vin):
         twc = self.master.getTWCbyVIN(vin)
+        try:
+            if twc is None or float(getattr(twc, "reportedAmpsActual", 0)) < 1:
+                return False
+            since = getattr(twc, "chargingCurrentSinceMonotonic", None)
+            return since is not None and time.monotonic() - since >= 30
+        except (TypeError, ValueError):
+            return False
+
+    def _watchdogPowerReady(self, vin, relaxed=False):
+        if relaxed:
+            if not self._recoveryIdentityMatches(vin):
+                return False
+        else:
+            try:
+                self._requireHomeChargerConnection(vin)
+            except RuntimeError:
+                return False
+        twc = self.master.getTWCbyVIN(vin)
+        if twc is None and relaxed:
+            twc = self._recoveryTWC(vin)
+        if twc is None:
+            return False
         minimum = max(twc.minAmpsTWCSupports,
                       self.master.config.get("config", {}).get("minAmpsPerTWC", 6))
         return (
@@ -552,6 +618,7 @@ class VehiclePriority:
                                       or not math.isfinite(value) or not 0 <= value <= maximum):
                 raise ValueError(f"{name} must be a non-negative finite number or null")
         telemetry_received = time.monotonic()
+        relaxed_identity = False
         with self._schedule_lock:
             window = self._activeManagedWindow(vin)
             desired_window = self._activeManagedWindow(
@@ -594,7 +661,21 @@ class VehiclePriority:
             try:
                 self._requireHomeChargerConnection(vin)
             except RuntimeError:
-                return result("unverified", "Fresh physical VIN identity is unavailable")
+                relaxed_identity = (
+                    action == "recover"
+                    and supervise
+                    and soc is not None
+                    and chargeLimit is not None
+                    and telemetryAge is not None
+                    and 0 <= telemetryAge <= 900
+                    and self._recoveryIdentityMatches(vin)
+                )
+                if not relaxed_identity:
+                    return result("unverified", "Fresh physical VIN identity is unavailable")
+                logger.warning(
+                    "Recovery identity relaxed for %s: charger VIN matches with fresh heartbeat",
+                    vin,
+                )
             if (soc is None or chargeLimit is None or telemetryAge is None or telemetryAge > 900):
                 if supervise and action in ("check", "recover"):
                     telemetry = self._readSupervisedChargeTelemetry(vin, window)
@@ -602,6 +683,25 @@ class VehiclePriority:
                         soc, chargeLimit, telemetryAge = (telemetry["soc"],
                             telemetry["chargeLimit"], telemetry["telemetryAge"])
                         telemetry_received = time.monotonic()
+            if (soc is None or chargeLimit is None or telemetryAge is None or telemetryAge > 900):
+                # The TeslaMate charge-limit/SOC entities update only on change
+                # and can be hours stale. The Wall Connector heartbeat carries
+                # the same car-reported values; use them while fresh.
+                twc_fallback = self.master.getTWCbyVIN(vin)
+                soc_value = limit_value = age = None
+                if twc_fallback is not None:
+                    try:
+                        soc_value = float(getattr(twc_fallback, "lastBatterySOC", None))
+                        limit_value = float(getattr(twc_fallback, "lastChargeLimit", None))
+                        since = getattr(twc_fallback, "chargingHeartbeatMonotonic", None)
+                        age = time.monotonic() - since if since is not None else None
+                    except (TypeError, ValueError):
+                        pass
+                if (soc_value is not None and limit_value is not None
+                        and 0 <= soc_value <= 100 and 0 <= limit_value <= 100
+                        and age is not None and 0 <= age <= 900):
+                    soc, chargeLimit, telemetryAge = soc_value, limit_value, age
+                    telemetry_received = time.monotonic()
             if soc is not None and chargeLimit is not None and telemetryAge is not None:
                 telemetryAge += time.monotonic() - telemetry_received
                 telemetry_received = time.monotonic()
@@ -619,14 +719,20 @@ class VehiclePriority:
                     return result('schedule_unconfirmed', 'Intended managed window is not confirmed on the vehicle')
                 # This is a single HA-budgeted recovery, never an autonomous retry.
                 # Reconciliation retains the physical-identity checks at every I/O.
-                intended = list(vehicle_settings.get('desiredChargeSchedules', {}).values())
-                if not intended:
-                    return result('schedule_unconfirmed', 'No persistent intended schedule is available')
-                try:
-                    self.setManagedChargeSchedules(vin, intended)
-                except RuntimeError:
-                    return result('schedule_unconfirmed', 'Budgeted schedule reconciliation could not confirm the intended window')
-                data['scheduleConfirmed'] = True
+                if relaxed_identity:
+                    logger.warning(
+                        "Recovery for %s cannot reconcile schedules without verified identity; starting with the desired window",
+                        vin,
+                    )
+                else:
+                    intended = list(vehicle_settings.get('desiredChargeSchedules', {}).values())
+                    if not intended:
+                        return result('schedule_unconfirmed', 'No persistent intended schedule is available')
+                    try:
+                        self.setManagedChargeSchedules(vin, intended)
+                    except RuntimeError:
+                        return result('schedule_unconfirmed', 'Budgeted schedule reconciliation could not confirm the intended window')
+                    data['scheduleConfirmed'] = True
             if telemetryAge is not None:
                 telemetryAge += time.monotonic() - telemetry_received
                 telemetry_received = time.monotonic()
@@ -638,20 +744,43 @@ class VehiclePriority:
             try:
                 self._requireHomeChargerConnection(vin)
             except RuntimeError:
-                return result("unverified", "Fresh physical VIN identity is unavailable")
+                relaxed_identity = relaxed_identity or (
+                    action == "recover"
+                    and supervise
+                    and soc is not None
+                    and chargeLimit is not None
+                    and telemetryAge is not None
+                    and 0 <= telemetryAge <= 900
+                    and self._recoveryIdentityMatches(vin)
+                )
+                if not relaxed_identity:
+                    return result("unverified", "Fresh physical VIN identity is unavailable")
+                logger.warning(
+                    "Recovery identity relaxed for %s: charger VIN matches with fresh heartbeat",
+                    vin,
+                )
             twc = self.master.getTWCbyVIN(vin)
+            if twc is None and relaxed_identity:
+                twc = self._recoveryTWC(vin)
+            if twc is None:
+                return result("unverified", "Home Wall Connector is unavailable")
             measured_at = getattr(twc, "chargingHeartbeatMonotonic", None)
             age = time.monotonic() - measured_at if measured_at is not None else None
             timeout = self.master.config.get("interfaces", {}).get("RS485", {}).get("slaveTimeout", 26)
             if (age is None or not 0 <= age < timeout
-                    or getattr(twc, "chargingMeasurementVIN", None) != vin):
+                    or (not relaxed_identity
+                        and getattr(twc, "chargingMeasurementVIN", None) != vin)):
                 return result("unverified", "Fresh VIN-associated current measurement is unavailable")
             data["heartbeatAge"] = age
             data["currentAmps"] = twc.reportedAmpsActual
             since = twc.chargingCurrentSinceMonotonic
             # Duration ends at the last actual heartbeat, not at request time.
             data["sustainedSeconds"] = max(0, measured_at - since) if since is not None else 0
-            data["powerReady"] = self._watchdogPowerReady(vin)
+            if (relaxed_identity and twc.reportedAmpsActual < 1
+                    and self.master.isVehicleStopPending(vin)):
+                self.master.cancelVehicleStop(vin, reason="manual")
+                logger.info("Cleared stale recovery stop for %s", vin)
+            data["powerReady"] = self._watchdogPowerReady(vin, relaxed_identity)
             if twc.reportedAmpsActual >= 1:
                 if data["sustainedSeconds"] >= 30:
                     return result("charging", "Fresh heartbeats confirm sustained current draw")
@@ -667,16 +796,19 @@ class VehiclePriority:
             if not supervisor.get("enabled"):
                 return result("unverified", "Explicit HA supervision is required for recovery")
             self._saveChargingSupervisor()
-            if self._activeManagedWindow(vin) != window or not self._watchdogPowerReady(vin):
+            if self._activeManagedWindow(vin) != window or not self._watchdogPowerReady(vin, relaxed_identity):
                 return result("waiting_for_power", "Window or allocation changed before dispatch")
             self._watchdog_dispatch.window = window
             self._watchdog_dispatch.started = time.monotonic()
             self._watchdog_dispatch.telemetryAge = telemetryAge
+            self._watchdog_dispatch.relaxed = relaxed_identity
             self._watchdog_dispatch.vin = vin
+            self._clearStartSuppression(vin)
             try:
                 accepted = self.car_api_charge({"charge": True, "vin": vin})
             finally:
                 self._watchdog_dispatch.vin = None
+                self._watchdog_dispatch.relaxed = False
             if not accepted or accepted == "error":
                 return result("failed", "Recovery command was not accepted")
             return result("recovering", "Recovery requested; current draw remains unconfirmed")
@@ -861,6 +993,8 @@ class VehiclePriority:
 
     def _requireHomeChargerConnection(self, vin):
         """Use live Wall Connector identity, never cached vehicle location."""
+        if getattr(self._relaxed_schedule, "vin", None) == vin:
+            return
         twc = self.master.getTWCbyVIN(vin)
         timeout = (
             self.master.config.get("interfaces", {})
@@ -937,7 +1071,7 @@ class VehiclePriority:
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError("Vehicle charge schedule has no valid ID") from exc
 
-    def setManagedChargeSchedules(self, vin, schedules):
+    def setManagedChargeSchedules(self, vin, schedules, allow_relaxed=False):
         vehicle_settings = self._getVehicleSettings(vin)
         if not isinstance(schedules, list) or not schedules:
             raise ValueError("schedules must be a non-empty list")
@@ -1024,8 +1158,9 @@ class VehiclePriority:
             _, current = self._readChargeSchedules(backend, vin, context)
             self._logSchedule(context, "validate_schedule_ids")
             self._scheduleIDs(current)
-            # Optimizing future intent must not move a window already confirmed
-            # active on this VIN. Stored intent alone is never confirmation.
+            # A replan must not move the active window while the car is drawing:
+            # the new start would be future and the current session would lose
+            # authorization. An idle car still accepts the planner's future start.
             effective = desired
             now = datetime.now(self._scheduleTimezone())
             date_key = now.date().isoformat()
@@ -1054,7 +1189,10 @@ class VehiclePriority:
                     )
                 except (KeyError, TypeError, ValueError):
                     confirmed = False
-                if confirmed:
+                if confirmed and (
+                    self._isDrawing(vin)
+                    or now - start < timedelta(minutes=15)
+                ):
                     pinned = {
                         "date": now.date(), "startTime": saved["startTime"],
                         "endTime": saved["endTime"],
@@ -1146,24 +1284,38 @@ class VehiclePriority:
             scheduling_was_enabled = vehicle_settings.get(
                 "managedChargeSchedulingEnabled", False
             )
-            # Pin active intent even when command authority/readback is unavailable.
-            # A later tomorrow-only optimization must not erase today's open plan.
+            # Preserve today's open plan only when the planner omitted it. Never
+            # rewrite a planner-provided today schedule: the planner installs a
+            # future start, while pinning an active start is always in the past
+            # and Tesla will not fire it.
             active_intent = self._activeManagedWindow(vin, schedules_key='desiredChargeSchedules')
             if active_intent:
                 active_date, clocks = active_intent.split('T')
                 active_start, active_end = clocks.split('/')
                 active_day = datetime.strptime(active_date, '%Y-%m-%d').date()
-                pinned = next((item for item in desired if item['date'] == active_day), None)
-                if pinned is None:
-                    pinned = {'date': active_day, 'vehicle': dict(desired[0]['vehicle'])}
-                    pinned['vehicle']['id'] = int(time.time()) + len(desired)
-                    desired.insert(0, pinned)
-                pinned['startTime'], pinned['endTime'] = active_start, active_end
-                pinned['vehicle'].update(
-                    daysOfWeek=1 << ((active_day.weekday() + 1) % 7),
-                    startTime=sum(int(part) * factor for part, factor in zip(active_start.split(':'), (60, 1))),
-                    endTime=sum(int(part) * factor for part, factor in zip(active_end.split(':'), (60, 1))),
+                today_item = next(
+                    (item for item in desired if item['date'] == active_day), None
                 )
+                if today_item is None:
+                    now_local = datetime.now(self._scheduleTimezone())
+                    start_dt = now_local + timedelta(
+                        minutes=15 - (now_local.minute % 15)
+                    )
+                    start_clock = start_dt.strftime('%H:%M')
+                    if start_clock < active_end:
+                        pinned = {
+                            'date': active_day,
+                            'startTime': start_clock,
+                            'endTime': active_end,
+                            'vehicle': dict(desired[0]['vehicle']),
+                        }
+                        pinned['vehicle']['id'] = int(time.time()) + len(desired)
+                        pinned['vehicle'].update(
+                            daysOfWeek=1 << ((active_day.weekday() + 1) % 7),
+                            startTime=sum(int(part) * factor for part, factor in zip(start_clock.split(':'), (60, 1))),
+                            endTime=sum(int(part) * factor for part, factor in zip(active_end.split(':'), (60, 1))),
+                        )
+                        desired.insert(0, pinned)
             vehicle_settings["desiredChargeSchedules"] = {
                 item["date"].isoformat(): {
                     "date": item["date"].isoformat(),
@@ -1179,9 +1331,13 @@ class VehiclePriority:
                    for key, value in schedule.items()) or set(confirmed) != set(vehicle_settings['desiredChargeSchedules']):
                 vehicle_settings['managedChargeSchedulesUnconfirmed'] = True
             self._saveChargingSupervisor()
-            return self._scheduleOperation(
-                vin, "setManagedChargeSchedules", reconcile, context
-            )
+            self._relaxed_schedule.vin = vin if allow_relaxed else None
+            try:
+                return self._scheduleOperation(
+                    vin, "setManagedChargeSchedules", reconcile, context
+                )
+            finally:
+                self._relaxed_schedule.vin = None
 
     def setManagedChargeSchedule(self, vin, schedule_date, start_time, end_time):
         result = self.setManagedChargeSchedules(
@@ -1368,7 +1524,10 @@ class VehiclePriority:
                                 and getattr(self._watchdog_dispatch, "vin", None)):
                             vin = self._watchdog_dispatch.vin
                             if (self.managedScheduleBlocksStart(vin)
-                                    or not self._watchdogPowerReady(vin)):
+                                    or not self._watchdogPowerReady(
+                                        vin,
+                                        getattr(self._watchdog_dispatch, "relaxed", False),
+                                    )):
                                 return False
                         if hasattr(module_ref, name):
                             if attempt > 0:

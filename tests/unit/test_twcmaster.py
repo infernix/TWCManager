@@ -1044,6 +1044,23 @@ class TestTWCMasterVehicleIdentityLifecycle:
 
 
 class TestEVSEPowerDistribution:
+    def test_duplicate_vin_claims_keep_both_physical_loads(self, master):
+        from TWCManager.TWCMaster import TWCMaster
+
+        local_a, local_b, remote = self.EVSE(), self.EVSE(), self.EVSE()
+        for evse in (local_a, local_b, remote):
+            evse.currentVIN = 'same-vin'
+        remote.isLocal = False
+        master.getAllEVSEs = Mock(return_value=[local_a, local_b, remote])
+        master.getDedupedEVSEs = lambda: TWCMaster.getDedupedEVSEs(master)
+        master.getMaxAmpsToDivideAmongSlaves.return_value = 10
+
+        master.distributeEVSEPower()
+
+        assert local_a.target == 1200
+        assert local_b.target == 1200
+        assert remote.target is None
+
     class EVSE:
         def __init__(self, maximum=9600, minimum=1200, controllers=None):
             self.maxPower = maximum
@@ -1053,6 +1070,7 @@ class TestEVSEPowerDistribution:
             self.wantsToCharge = True
             self.isReadOnly = False
             self.target = None
+            self.currentVIN = ""
 
         def setTargetPower(self, watts):
             self.target = watts
@@ -1104,14 +1122,97 @@ class TestEVSEPowerDistribution:
 
         assert [evse.target for evse in evses] == [expected, expected]
 
-    def test_below_minimum_share_is_available_to_remaining_evse(self, master):
+    def test_insufficient_budget_preserves_existing_selection_order(self, master):
         evses = [self.EVSE(), self.EVSE()]
         master.getDedupedEVSEs.return_value = evses
         master.getMaxAmpsToDivideAmongSlaves.return_value = 5
 
         master.distributeEVSEPower()
 
-        assert [evse.target for evse in evses] == [0, 1200]
+        assert [evse.target for evse in evses] == [1200, 0]
+
+    @pytest.mark.parametrize("limiting_budget", ["site", "Gen2TWCs", "TeslaAPIController"])
+    def test_two_local_cars_follow_minimum_aware_budget_transitions(
+        self, master, limiting_budget
+    ):
+        controllers = [
+            {"name": "Gen2TWCs", "ref": Mock(maxPower=3840)},
+            {"name": "TeslaAPIController", "ref": Mock(maxPower=3840)},
+        ]
+        master.getModulesByType.return_value = controllers
+        evses = [
+            self.EVSE(maximum=3840, minimum=1440, controllers=[
+                "Gen2TWCs", "TeslaAPIController"
+            ]),
+            self.EVSE(maximum=3840, minimum=1440, controllers=["Gen2TWCs"]),
+        ]
+        # Give both cars both memberships when testing the API controller's
+        # shared cap, as happens when both local VINs have API views.
+        if limiting_budget == "TeslaAPIController":
+            evses[1].controllers.append("TeslaAPIController")
+        master.getDedupedEVSEs.return_value = evses
+
+        for amps, targets in [
+            (16, [1920, 1920]),
+            (6, [1440, 0]),
+            (11, [2640, 0]),
+            (12, [1440, 1440]),
+        ]:
+            master.getMaxAmpsToDivideAmongSlaves.return_value = (
+                amps if limiting_budget == "site" else 16
+            )
+            for controller in controllers:
+                controller["ref"].maxPower = (
+                    amps * 240 if controller["name"] == limiting_budget else 3840
+                )
+
+            master.distributeEVSEPower()
+
+            assert [evse.target for evse in evses] == targets
+
+    def test_fair_share_preserves_later_cars_larger_minimum(self, master):
+        evses = [
+            self.EVSE(maximum=2400, minimum=1200),
+            self.EVSE(maximum=4800, minimum=3600),
+        ]
+        master.getDedupedEVSEs.return_value = evses
+        master.getMaxAmpsToDivideAmongSlaves.return_value = 20
+
+        master.distributeEVSEPower()
+
+        assert [evse.target for evse in evses] == [1200, 3600]
+
+    def test_below_minimum_capacity_cannot_make_a_small_api_offer(self, master):
+        # A merged API view can report a stale pilot ceiling below the local
+        # connector's minimum. Never offer that unusable positive capacity.
+        evses = [
+            self.EVSE(maximum=240, minimum=1440),
+            self.EVSE(maximum=3840, minimum=1440),
+        ]
+        master.getDedupedEVSEs.return_value = evses
+        master.getMaxAmpsToDivideAmongSlaves.return_value = 6
+
+        master.distributeEVSEPower()
+
+        assert [evse.target for evse in evses] == [0, 1440]
+
+    def test_unselected_controller_member_does_not_take_other_controllers_budget(
+        self, master
+    ):
+        evses = [
+            self.EVSE(minimum=1440, controllers=["Gen2TWCs"]),
+            self.EVSE(minimum=1440, controllers=["Gen2TWCs"]),
+            self.EVSE(minimum=1440),
+        ]
+        master.getModulesByType.return_value.append(
+            {"name": "Gen2TWCs", "ref": Mock(maxPower=1440)}
+        )
+        master.getDedupedEVSEs.return_value = evses
+        master.getMaxAmpsToDivideAmongSlaves.return_value = 12
+
+        master.distributeEVSEPower()
+
+        assert [evse.target for evse in evses] == [1440, 0, 1440]
 
     def test_controller_limits_account_for_all_memberships(self, master):
         evses = [

@@ -9,7 +9,7 @@ import ssl
 import subprocess
 from requests.adapters import HTTPAdapter
 from urllib3.util.ssl_ import create_urllib3_context
-from threading import Thread
+from threading import Lock, RLock, Thread
 import time
 from urllib.parse import urlencode, urlsplit, parse_qs
 import jwt
@@ -99,6 +99,11 @@ class TeslaAPI:
         self.master = master
         self.carApiVehicles = []
         self._ownerToken = False
+        self._homeLocationLock = Lock()
+        self._homeLocationPending = set()
+        self._refreshLock = RLock()
+        self._refreshWorkerLock = Lock()
+        self._tokensFromSync = False
         self.session = requests.Session()
         tls13_adapter = TLS13Adapter()
         for host in (
@@ -166,6 +171,17 @@ class TeslaAPI:
         return False
 
     def apiRefresh(self):
+        if self._tokensFromSync or self.master.tokenSyncEnabled():
+            return False
+        spending = self.getCarApiRefreshToken()
+        with self._refreshLock:
+            # A waiting caller must not spend a refresh token already rotated
+            # by another caller (Tesla can revoke reused refresh credentials).
+            if self.getCarApiRefreshToken() != spending:
+                return bool(self.getCarApiBearerToken())
+            return self._apiRefreshLocked()
+
+    def _apiRefreshLocked(self):
         # Owner tokens use Tesla's existing public ownerapi client. Fleet login
         # keeps its explicitly configured client and authentication flow.
         owner = self._ownerToken or (
@@ -231,19 +247,70 @@ class TeslaAPI:
         self.master.queue_background_task({"cmd": "saveSettings"})
         return True
 
-    def refreshTokenIfNeeded(self):
-        # Proactively refresh the bearer token if it's missing or close to
-        # expiry. Called both from car_api_available() (ahead of vehicle
-        # commands) and from read-only callers such as Storm Watch, which
-        # otherwise have no other path that keeps the token alive.
-        now = time.time()
-        if not self.master.tokenSyncEnabled() and (
-            self.getCarApiBearerToken() == ""
-            or self.getCarApiTokenExpireTime() - now < 60 * 60
-        ):
-            if self.getCarApiRefreshToken() != "":
+    def refreshTokenIfNeeded(self, background=False):
+        # The serial loop must never wait for an OAuth network request.
+        # Commands/read callers keep their synchronous authentication contract.
+        if (self._tokensFromSync or self.master.tokenSyncEnabled() or not self.getCarApiRefreshToken()
+                or (self.getCarApiBearerToken()
+                    and self.getCarApiTokenExpireTime() - time.time() >= 60 * 60)):
+            return
+        if background:
+            if self.getCarApiRetryRemaining() > 0:
+                return
+            if not self._refreshWorkerLock.acquire(blocking=False):
+                return
+            try:
+                Thread(target=self._refreshInBackground, daemon=True).start()
+            except Exception:
+                self._refreshWorkerLock.release()
+                raise
+            return
+        with self._refreshLock:
+            now = time.time()
+            if (not self.master.tokenSyncEnabled()
+                    and (not self.getCarApiBearerToken()
+                         or self.getCarApiTokenExpireTime() - now < 60 * 60)
+                    and self.getCarApiRefreshToken()):
                 logger.log(logging.INFO8, "Attempting token refresh")
                 self.apiRefresh()
+
+    def _refreshInBackground(self):
+        try:
+            self.refreshTokenIfNeeded()
+        finally:
+            self._refreshWorkerLock.release()
+
+    def _vehicleCommandPost(self, url, headers, **kwargs):
+        # Retry only an explicitly expired credential, never an ambiguous
+        # command outcome. A second 401 is terminal for this invocation.
+        kwargs.setdefault("timeout", 30)
+        retryAllowed = kwargs.pop("retryAllowed", None)
+        for attempt in range(2):
+            sent = headers["Authorization"].split(" ", 1)[-1]
+            response = self.session.post(url, headers=headers, **kwargs)
+            if response.status_code != 401:
+                return response
+            with self._refreshLock:
+                if sent != self.getCarApiBearerToken():
+                    renewed = bool(self.getCarApiBearerToken())
+                elif attempt == 0 and "expired" in response.text.lower():
+                    renewed = (not self.master.tokenSyncEnabled()
+                               and bool(self.getCarApiRefreshToken())
+                               and self.apiRefresh())
+                else:
+                    # Synced tokens belong to their upstream writer. Locally
+                    # owned dead access tokens must not be sent repeatedly.
+                    if not self._tokensFromSync and not self.master.tokenSyncEnabled():
+                        self.setCarApiBearerToken("")
+                        self.master.queue_background_task({"cmd": "saveSettings"})
+                    renewed = False
+            if attempt or not renewed:
+                response.raise_for_status()
+                return response
+            if retryAllowed is not None and not retryAllowed():
+                raise requests.exceptions.RequestException("Vehicle command no longer authorized")
+            headers["Authorization"] = "Bearer " + self.getCarApiBearerToken()
+        return response
 
     def car_api_available(self, charge=None, vin=None):
         now = time.time()
@@ -610,7 +677,8 @@ class TeslaAPI:
             charge = task.get("charge", None)
             vin = task.get("vin", None)
 
-        if charge is True and self.master.isVehicleStopPending(vin) is True:
+        if charge is True and (self.master.isVehicleStopPending(vin) is True
+                               or self.master.chargingPriorityBlocksStart(vin) is True):
             logger.info(
                 "TeslaAPI: suppressing stale charge start while stop is pending"
             )
@@ -653,7 +721,7 @@ class TeslaAPI:
                 vehicle.delayNextWakeAttempt = 0
 
         startOrStop = "start" if charge else "stop"
-        result = "success"
+        result = "success" if charge else "error"
         logger.log(logging.INFO8, "startOrStop is set to " + str(startOrStop))
 
         for vehicle in vehicles:
@@ -793,14 +861,22 @@ class TeslaAPI:
 
             # Retry up to 3 times on certain errors.
             for _ in range(0, 3):
+                apiResponseDict = {}
                 try:
                     if charge:
                         priority = self.master.getModuleByName("VehiclePriority")
                         if (self.master.isVehicleStopPending(vehicle.VIN) is True
                                 or (priority and priority.managedScheduleBlocksStart(vehicle.VIN) is True)):
                             break
-                    req = self.session.post(
-                        url, headers=headers, verify=self.verifyCert
+                    if not charge and not self.master.priorityStopDispatchAllowed(vehicle.VIN):
+                        result = "error"
+                        break
+                    req = self._vehicleCommandPost(
+                        url, headers=headers, verify=self.verifyCert,
+                        retryAllowed=lambda: (
+                            (self.master.isVehicleStopPending(vehicle.VIN) is not True
+                             and not (priority and priority.managedScheduleBlocksStart(vehicle.VIN) is True))
+                            if charge else self.master.priorityStopDispatchAllowed(vehicle.VIN)),
                     )
                     logger.log(
                         logging.INFO8,
@@ -808,7 +884,9 @@ class TeslaAPI:
                     )
                     apiResponseDict = json.loads(req.text)
                 except requests.exceptions.RequestException:
-                    pass
+                    result = "error"
+                    self.updateCarApiLastErrorTime(vehicle)
+                    break
                 except json.decoder.JSONDecodeError:
                     pass
 
@@ -865,6 +943,7 @@ class TeslaAPI:
                         self.updateCarApiLastErrorTime(vehicle)
                     else:
                         if apiResponseDict["response"]["result"] == True:
+                            result = "success"
                             self.resetCarApiLastErrorTime(vehicle)
                         elif charge:
                             reason = self.findReason(apiResponseDict)
@@ -939,6 +1018,7 @@ class TeslaAPI:
                             self.updateCarApiLastErrorTime(vehicle)
 
                 except (KeyError, TypeError):
+                    result = "error"
                     # This catches cases like trying to access
                     # apiResponseDict['response'] when 'response' doesn't exist in
                     # apiResponseDict.
@@ -1191,8 +1271,8 @@ class TeslaAPI:
         state = qs.get("state", [None])[0]
         return self.fleetTokenExchange(code, state)
 
-    def setCarApiBearerToken(self, token=None):
-        if self.master.tokenSyncEnabled():
+    def setCarApiBearerToken(self, token=None, fromSync=False):
+        if (self._tokensFromSync or self.master.tokenSyncEnabled()) and not fromSync:
             return False
         self.carApiBearerToken = token or ""
         self._ownerToken = False
@@ -1236,6 +1316,8 @@ class TeslaAPI:
         return True
 
     def setCarApiRefreshToken(self, token):
+        if self._tokensFromSync or self.master.tokenSyncEnabled():
+            return False
         self.carApiRefreshToken = token
         if (
             token
@@ -1251,6 +1333,38 @@ class TeslaAPI:
     def setCarApiTokenExpireTime(self, value):
         self.carApiTokenExpireTime = value
         return True
+
+    def applySyncedTokens(self, accessToken, refreshToken):
+        # The source owns refresh rotation, including during __init__ before
+        # tokenSyncEnabled() can see its module registration.
+        if not accessToken or not refreshToken:
+            return False
+        with self._refreshLock:
+            if not self.setCarApiBearerToken(accessToken, fromSync=True):
+                return False
+            self.carApiRefreshToken = refreshToken
+            self._tokensFromSync = True
+            self.setCarApiTokenExpireTime(99999 * 99999 * 99999)
+        return True
+
+    def restoreApiTokens(self, accessToken, refreshToken, expiry):
+        # Startup sync precedes settings restoration. Never replace that fresh
+        # source snapshot with an older settings.json token pair.
+        with self._refreshLock:
+            if self._tokensFromSync:
+                return
+            synced = self.master.tokenSyncEnabled()
+            self.setCarApiBearerToken(accessToken, fromSync=synced)
+            self.carApiRefreshToken = refreshToken or ""
+            if synced:
+                self.setCarApiTokenExpireTime(99999 * 99999 * 99999)
+            elif expiry != 99999 * 99999 * 99999:
+                # An old synced sentinel is not an expiry when sync is off;
+                # retain the token's decoded exp instead.
+                try:
+                    self.setCarApiTokenExpireTime(float(expiry))
+                except (TypeError, ValueError):
+                    self.setCarApiTokenExpireTime(time.time())
 
     def _ownerScheduleCommand(self, vin, operation, **parameters):
         if not isinstance(vin, str) or not vin:
@@ -1378,8 +1492,14 @@ class TeslaAPI:
         body = {"charging_amps": charge_rate}
 
         try:
-            req = self.session.post(
-                url, headers=headers, json=body, verify=self.verifyCert
+            if (self.master.chargingPriorityBlocksStart(vehicle.VIN) is True
+                    or self.master.isVehicleStopPending(vehicle.VIN) is True):
+                return False
+            req = self._vehicleCommandPost(
+                url, headers=headers, json=body, verify=self.verifyCert,
+                retryAllowed=lambda: (
+                    self.master.chargingPriorityBlocksStart(vehicle.VIN) is not True
+                    and self.master.isVehicleStopPending(vehicle.VIN) is not True),
             )
             logger.log(
                 logging.INFO8,
@@ -1440,43 +1560,41 @@ class TeslaAPI:
 
     def vehicleIsDefinitelyHome(self, vin):
         for car in self.carApiVehicles:
-            if car.VIN == vin:
-                if not car.atHome:
-                    # Force a real fetch; the status deferral would otherwise
-                    # return cached (possibly stale) coordinates unqueried.
-                    car.statusDeferral = 0
-                    updated = car.update_location(0)
-                    if updated and not car.atHome:
-                        logger.log(
-                            logging.INFO2,
-                            car.name
-                            + " was connected to a TWC, so is definitely home.",
-                        )
-                        if car.gpsAsOf and time.time() - car.gpsAsOf > 600:
-                            # The car is home (the TWC reports its VIN), but
-                            # its GPS fix is stale - don't move home to
-                            # wherever the car last had reception.
-                            logger.log(
-                                logging.INFO2,
-                                "Not resetting home location: "
-                                + car.name
-                                + "'s GPS fix is stale.",
-                            )
-                        else:
-                            logger.log(
-                                logging.INFO2,
-                                "Resetting home location to ("
-                                + str(car.lat)
-                                + ", "
-                                + str(car.lon)
-                                + ")",
-                            )
-                            self.master.setHomeLat(car.lat)
-                            self.master.setHomeLon(car.lon)
-                            self.master.queue_background_task({"cmd": "sunrise"})
-                            self.master.queue_background_task({"cmd": "saveSettings"})
-                        car.atHome = True
+            if car.VIN != vin or car.atHome:
+                continue
+            car.atHome = True
+            with self._homeLocationLock:
+                if vin in self._homeLocationPending:
+                    return
+                self._homeLocationPending.add(vin)
+            Thread(target=self._refreshConfirmedHomeLocation, args=(car,), daemon=True).start()
+            return
+
+    def _refreshConfirmedHomeLocation(self, car):
+        """Preserve GPS calibration without blocking heartbeats or VIN queries."""
+        try:
+            car.statusDeferral = 0
+            updated = car.update_location(0)
+            twc = self.master.getTWCbyVIN(car.VIN)
+            if (not updated or twc is None
+                    or getattr(twc, "vehicleIdentityVerified", False) is not True
+                    or not twc._vehicle_present_for_api_control()
+                    or not 0 <= time.time() - twc.timeLastRx < 26):
                 return
+            if not car.atHome:
+                if car.gpsAsOf and time.time() - car.gpsAsOf > 600:
+                    logger.log(logging.INFO2, "Not resetting home location: %s's GPS fix is stale.", car.name)
+                else:
+                    self.master.setHomeLat(car.lat)
+                    self.master.setHomeLon(car.lon)
+                    self.master.queue_background_task({"cmd": "sunrise"})
+                    self.master.queue_background_task({"cmd": "saveSettings"})
+            car.atHome = True
+        except Exception as exc:
+            logger.warning("Home location refresh failed for %s: %s", car.VIN, type(exc).__name__)
+        finally:
+            with self._homeLocationLock:
+                self._homeLocationPending.discard(car.VIN)
 
     def wakeVehicle(self, vehicle):
         apiResponseDict = None
@@ -1491,16 +1609,12 @@ class TeslaAPI:
         }
         req = None
         try:
-            req = self.session.post(url, headers=headers, verify=self.verifyCert)
+            req = self._vehicleCommandPost(url, headers=headers, verify=self.verifyCert)
             logger.log(logging.INFO8, "Car API cmd wake_up" + str(req))
             req.raise_for_status()
             apiResponseDict = json.loads(req.text)
         except requests.exceptions.RequestException:
-            if req is not None and req.status_code == 401 and "expired" in req.text:
-                # If the token is expired, refresh it and try again
-                if self.apiRefresh():
-                    return self.wakeVehicle(vehicle)
-            elif req is not None and req.status_code == 429:
+            if req is not None and req.status_code == 429:
                 # We're explicitly being told to back off
                 self.errorCount = max(30, self.errorCount)
                 self.updateCarApiLastErrorTime(vehicle)
@@ -1787,7 +1901,7 @@ class CarApiVehicle:
             "Authorization": "Bearer " + self.carapi.getCarApiBearerToken(),
         }
         try:
-            response = self.carapi.session.post(
+            response = self.carapi._vehicleCommandPost(
                 url + "/command/set_charge_limit",
                 headers=headers,
                 json={"percent": limit},

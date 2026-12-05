@@ -95,6 +95,7 @@ class TWCSlave:
         self.chargingCurrentSinceMonotonic = None
         self.chargingMeasurementVIN = None
         self.vehicleIdentityVerified = False
+        self.vehicleIdentityEpoch = 0
         self.vehicleAbsentSinceMonotonic = None
         self.expectedVINPart = None
         self.VINData = ["", "", ""]
@@ -212,6 +213,7 @@ class TWCSlave:
         self.lastVINQuery = 0
         self.vinQueryAttempt = 0
         self.vehicleIdentityVerified = False
+        self.vehicleIdentityEpoch += 1
         self.expectedVINPart = None
         self.chargingCurrentSinceMonotonic = None
         self.chargingMeasurementVIN = None
@@ -224,6 +226,7 @@ class TWCSlave:
             # Ready/zero-current heartbeats are ambiguous. Retain display identity,
             # but revoke command authority until the connector supplies a fresh VIN.
             self.vehicleIdentityVerified = False
+            self.vehicleIdentityEpoch += 1
             self.APIcontrol = False
             self.VINData = ["", "", ""]
             self.expectedVINPart = None
@@ -840,6 +843,7 @@ class TWCSlave:
                     "Managed charging session enforcement failed for %s",
                     self.currentVIN,
                 )
+        self.master.updateChargingPriority()
         self.refreshingChargerLoadStatus()
 
         if self.reportedState == 0x02:
@@ -1301,9 +1305,21 @@ class TWCSlave:
         # desiredAmpsOffered == 0. In that case, slave's response should always
         # look like this:
         #   S 032e 0.25/0.00A: 03 0000 0019 0000 M: 05 0000 0000 0000
-        if self.reportedAmpsMax != desiredAmpsOffered or desiredAmpsOffered == 0:
+        self.masterHeartbeatData = self._amps_heartbeat(desiredAmpsOffered)
+
+        if len(self.master.getMasterHeartbeatOverride()) >= 7:
+            self.masterHeartbeatData = self.master.getMasterHeartbeatOverride()
+
+        if logger.getEffectiveLevel() <= logging.INFO:
+            self.print_status(heartbeatData)
+
+    def _amps_heartbeat(self, desiredAmpsOffered):
+        # A Gen2 stuck starting can report the correct pilot yet stay near 6 A.
+        # Resend in state 08 to complete the handoff; stable states stay quiet.
+        if (self.reportedAmpsMax != desiredAmpsOffered
+                or desiredAmpsOffered == 0 or self.reportedState == 0x08):
             desiredHundredthsOfAmps = int(desiredAmpsOffered * 100)
-            self.masterHeartbeatData = bytearray(
+            return bytearray(
                 [
                     (0x09 if self.protocolVersion == 2 else 0x05),
                     (desiredHundredthsOfAmps >> 8) & 0xFF,
@@ -1317,15 +1333,10 @@ class TWCSlave:
                 ]
             )
         else:
-            self.masterHeartbeatData = bytearray(
+            return bytearray(
                 [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
             )
 
-        if len(self.master.getMasterHeartbeatOverride()) >= 7:
-            self.masterHeartbeatData = self.master.getMasterHeartbeatOverride()
-
-        if logger.getEffectiveLevel() <= logging.INFO:
-            self.print_status(heartbeatData)
 
     def _record_charging_measurement(self):
         """Called only for received slave heartbeats, never cached status reads."""
@@ -1370,6 +1381,7 @@ class TWCSlave:
 
     def safeAmpsOffer(self, desiredAmpsOffered):
         """Read-only form of the shared electrical allocation clamp."""
+        desiredAmpsOffered = self.master.chargingPriorityTarget(self, desiredAmpsOffered)
         # Reserve both outstanding offers and actual draw: a car can still be
         # ramping down, or can start taking an offer it has not yet used.
         budget = max(
@@ -1380,8 +1392,7 @@ class TWCSlave:
             ),
         )
         reserved = sum(
-            max(0, other.lastAmpsOffered, other.reportedAmpsActual,
-                other.reportedAmpsMax if isinstance(other, TWCSlave) else 0)
+            self.master.chargingPriorityReservation(other)
             for other in self.master.getSlaveTWCs()
             if other.TWCID != self.TWCID
         )

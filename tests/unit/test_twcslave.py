@@ -190,6 +190,25 @@ class TestTWCSlaveHeartbeat:
         
         assert slave.lastHeartbeatDebugOutput == "Test output"
 
+    @pytest.mark.parametrize("protocol,command", [(1, 0x05), (2, 0x09)])
+    def test_starting_resends_matching_pilot_then_stable_state_goes_quiet(
+        self, slave, protocol, command
+    ):
+        slave.protocolVersion = protocol
+        slave.reportedAmpsMax = 16
+        slave.reportedAmpsActual = 6.16
+        slave.reportedState = 0x08
+        assert slave._amps_heartbeat(16) == bytearray([command, 6, 64, 0, 0, 0, 0, 0, 0])
+        slave.reportedState = 0x01
+        assert slave._amps_heartbeat(16) == bytearray(9)
+
+    @pytest.mark.parametrize("state", [0x00, 0x01, 0x03, 0x04, 0x09])
+    def test_matching_pilot_is_not_resent_outside_starting(self, slave, state):
+        slave.reportedState = state
+        slave.reportedAmpsMax = 16
+        assert slave._amps_heartbeat(16) == bytearray(9)
+        assert slave._amps_heartbeat(0)[0] == 0x05
+
 
 class TestTWCSlaveVehicleModule:
     """Test TWCSlave vehicle module selection."""
@@ -665,6 +684,9 @@ class TestTWCSlaveVehicleRateControl:
             wiringMaxAmpsAllTWCs=16, minAmpsPerTWC=6
         )
         slave.master.settings = {}
+        slave.master.chargingPriorityTarget.side_effect = lambda twc, requested: requested
+        slave.master.chargingPriorityReservation.side_effect = lambda twc: max(
+            0, twc.lastAmpsOffered, twc.reportedAmpsActual, twc.reportedAmpsMax)
         slave.master.hex_str.return_value = "4142"
         slave.master.getModulesByType.return_value = []
         slave.master.getMaxAmpsToDivideAmongSlaves.return_value = 16

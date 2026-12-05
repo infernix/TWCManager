@@ -91,6 +91,12 @@ class MQTTControl:
         # Takes an MQTT message which has a message body of the following format:
         # [Amps to charge at],[Seconds to charge for]
         # eg. 24,3600
+        if message.topic == self.topicPrefix + "/control/chargingPriority":
+            try:
+                self.master.setChargingPriority(message.payload.decode("utf-8").strip())
+            except (UnicodeDecodeError, ValueError):
+                logger.warning("MQTT chargingPriority rejected: unknown vehicle VIN")
+            return
         if message.topic == self.topicPrefix + "/control/chargeNow":
             payload = str(message.payload.decode("utf-8"))
             logger.log(

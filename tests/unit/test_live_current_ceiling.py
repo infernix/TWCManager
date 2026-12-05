@@ -9,6 +9,13 @@ from TWCManager.TWCSlave import TWCSlave
 def charger(budget=10):
     master = Mock()
     master.settings = {}
+    master.chargingPriorityHolds = {}
+    master.chargingPriorityRevoked = set()
+    master.chargingPrioritySelected = None
+    master.chargingPriorityTarget.side_effect = lambda slave, requested: requested
+    master.chargingPriorityReservation.side_effect = lambda slave: max(
+        0, slave.lastAmpsOffered, slave.reportedAmpsActual,
+        slave.reportedAmpsMax if isinstance(slave, TWCSlave) else 0)
     master.hex_str.return_value = "8499"
     master.getMaxAmpsToDivideAmongSlaves.return_value = budget
     master.getMasterHeartbeatOverride.return_value = []
@@ -221,3 +228,25 @@ def test_central_distributor_offers_discovery_minimum_without_api_commands():
     assert local.set_last_amps_offered(local._evseTargetAmps) == 6
     assert not local._queue_vehicle_rate(6)
     master.queue_background_task.assert_not_called()
+
+
+def test_idle_pilot_reserves_capacity_until_withdrawal_is_reported():
+    first, master, transport = charger(11)
+    second = TWCSlave(bytearray.fromhex("7610"), 32, first.config, master)
+    for slave in (first, second):
+        slave.protocolVersion = 2
+        slave.reportedState = 9
+        slave.reportedAmpsActual = 0
+        slave.reportedAmpsMax = 6
+        slave.lastAmpsOffered = 0
+        slave.chargingHeartbeatMonotonic = time.monotonic()
+        slave.masterHeartbeatData = bytearray([9, 0, 0, 0, 0, 0, 0])
+    master.getSlaveTWCs.return_value = [first, second]
+    assert first.safeAmpsOffer(11) == 0
+    assert first.safeAmpsOffer(11) == 0  # Idle is not pilot withdrawal.
+    second.reportedAmpsMax = 0
+    assert first.safeAmpsOffer(11) == 11
+    second.reportedAmpsActual = 6.5
+    assert first.safeAmpsOffer(11) == 0  # Ramp-down draw still reserves capacity.
+
+

@@ -410,17 +410,22 @@ def background_tasks_thread(master):
 def urgent_stop_tasks_thread(master):
     while True:
         task = master.getUrgentStop()
+        success = False
         try:
+            master.chargingPriorityDispatch.task = task
             vehicleModule = master.getModuleByName("VehiclePriority")
             if not vehicleModule:
                 vehicleModule = get_vehicle_module()
-            vehicleModule.car_api_charge(task)
+            result = vehicleModule.car_api_charge(task)
+            success = bool(result) and result != "error"
         except Exception as e:
             logger.error(
                 f"UrgentStopError: {traceback.format_exc()}, occurred when stopping vehicle: {e}",
                 extra={"colored": "red"},
             )
         finally:
+            master.chargingPriorityDispatch.task = None
+            master.chargingPriorityStopResult(task, success)
             master.doneUrgentStop(task)
 
 
@@ -990,7 +995,7 @@ while True:
             master.lastTeslaTokenRefreshCheck = time.time()
             carapi = master.getModuleByName("TeslaAPI")
             if carapi:
-                carapi.refreshTokenIfNeeded()
+                carapi.refreshTokenIfNeeded(background=True)
 
         ########################################################################
         # See if there's an incoming message on the input interface.

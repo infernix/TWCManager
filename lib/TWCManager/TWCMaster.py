@@ -111,6 +111,7 @@ class TWCMaster:
         self.urgentStopTasks = {}
         self.chargingPriorityLock = threading.RLock()
         self.chargingPriorityHolds = {}
+        self.chargingPriorityReleases = {}
         self.chargingPriorityRevoked = set()
         self.chargingPriorityDispatch = threading.local()
         self.chargingPrioritySelected = None
@@ -192,6 +193,7 @@ class TWCMaster:
             finally:
                 self.releaseBackgroundTasksLock()
             self.chargingPriorityHolds.clear()
+            self.chargingPriorityReleases.clear()
             self.chargingPriorityRevoked.clear()
         self.queue_background_task({"cmd": "saveSettings"})
 
@@ -229,6 +231,10 @@ class TWCMaster:
                             self.urgentStopTasks.pop(vin, None)
                     finally:
                         self.releaseBackgroundTasksLock()
+                    if state.get("stopped") is not None:
+                        self.chargingPriorityReleases[vin] = {
+                            "at": now, "retryAt": now, "attempts": 0,
+                        }
             for vin, slave in held.items():
                 state = self.chargingPriorityHolds.get(vin)
                 identity = (bytes(slave.TWCID), slave.vehicleIdentityVerified,
@@ -247,6 +253,29 @@ class TWCMaster:
                     self.queueUrgentStop(vin, priorityOwned=True)
                     state["task"] = self.urgentStopTasks.get(vin)
                     state["retryAt"] = now + 30
+            # A priority stop is not a permanent stop. Once the preferred car is
+            # idle and the held car's own managed window is still open, resume it.
+            for vin, state in list(self.chargingPriorityReleases.items()):
+                if state["attempts"] >= 3 or now - state["at"] > 900:
+                    self.chargingPriorityReleases.pop(vin, None)
+                    continue
+                if preferred is not None or now < state["retryAt"] or self.isVehicleStopPending(vin):
+                    continue
+                slave = next((s for s in slaves if s.currentVIN == vin), None)
+                if slave is None or slave.reportedAmpsActual >= 1:
+                    self.chargingPriorityReleases.pop(vin, None)
+                    continue
+                vehicle_settings = self.settings.get("Vehicles", {}).get(vin, {})
+                if vehicle_settings.get("managedChargeSchedulesUnconfirmed", False):
+                    state["retryAt"] = now + 30
+                    continue
+                vehicle = self.getModuleByName("VehiclePriority")
+                if vehicle is None or vehicle._activeManagedWindow(vin) is None:
+                    self.chargingPriorityReleases.pop(vin, None)
+                    continue
+                self.queue_background_task({"cmd": "charge", "charge": True, "vin": vin})
+                state["attempts"] += 1
+                state["retryAt"] = now + 60
 
     def chargingPriorityStopResult(self, task, success):
         with self.chargingPriorityLock:

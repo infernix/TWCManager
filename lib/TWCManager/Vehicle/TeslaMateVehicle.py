@@ -227,11 +227,7 @@ class TeslaMateVehicle(TelmetryBase):
                     if access_token and refresh_token:
                         # Set Bearer and Refresh Tokens
                         carapi = self.master.getModuleByName("TeslaAPI")
-                        if carapi:
-                            # We don't want to refresh the token - let the source handle that.
-                            carapi.setCarApiTokenExpireTime(99999 * 99999 * 99999)
-                            carapi.setCarApiBearerToken(access_token)
-                            carapi.setCarApiRefreshToken(refresh_token)
+                        if carapi and carapi.applySyncedTokens(access_token, refresh_token):
                             self.lastSync = time.time()
                             logger.log(
                                 logging.INFO,

@@ -44,8 +44,8 @@ class MQTTStatus:
         self.__config = master.config
         self.__master = master
         self.__msgRate = {}
-        self.__lastMeasurement = None
-        self.__measurementHistory = []
+        self.__lastMeasurement = {}
+        self.__measurementHistory = {}
 
         try:
             self.__configMQTT = self.__config["status"]["MQTT"]
@@ -195,10 +195,8 @@ class MQTTStatus:
             )
             for slave in slaves
         ]
-        fingerprint = tuple(sorted(sample[:3] for sample in samples))
-        if fingerprint == self.__lastMeasurement or not any(
-            sample[1] is not None for sample in samples
-        ):
+        fingerprint = {sample[0]: sample[1:3] for sample in samples}
+        if fingerprint == self.__lastMeasurement:
             return
 
         now = time.monotonic()
@@ -206,33 +204,50 @@ class MQTTStatus:
         valid = bool(samples)
         observed_at = None
         amps = 0
-        for _, heartbeat, epoch, current in samples:
-            if not math.isfinite(current) or current < 0:
+        history = {}
+        for twcid, heartbeat, epoch, current in samples:
+            current_valid = math.isfinite(current) and current >= 0
+            if not current_valid:
                 valid = False
             else:
                 amps += current
-            if (
-                heartbeat is None
-                or epoch is None
-                or not math.isfinite(heartbeat)
-                or not math.isfinite(epoch)
-                or not 0 <= now - heartbeat < 26
-                or not 0 <= epoch_now - epoch < 26
-            ):
-                valid = False
+            heartbeat_valid = (
+                heartbeat is not None
+                and epoch is not None
+                and math.isfinite(heartbeat)
+                and math.isfinite(epoch)
+            )
+            sample_valid = (
+                current_valid
+                and heartbeat_valid
+                and 0 <= now - heartbeat < 26
+                and 0 <= epoch_now - epoch < 26
+            )
+            valid = valid and sample_valid
             sample_epoch = epoch if epoch is not None and math.isfinite(epoch) else 0
             observed_at = (
                 sample_epoch if observed_at is None else min(observed_at, sample_epoch)
             )
+            connector_history = [
+                entry for entry in self.__measurementHistory.get(twcid, [])
+                if 0 <= now - entry[0] <= 90
+            ]
+            if (
+                heartbeat_valid
+                and self.__lastMeasurement.get(twcid) != (heartbeat, epoch)
+                and 0 <= now - heartbeat <= 90
+            ):
+                connector_history.append((
+                    heartbeat, [epoch, current if current_valid else 0, sample_valid]
+                ))
+            history[twcid] = connector_history[-100:]
 
-        history = [
-            entry for entry in self.__measurementHistory if 0 <= now - entry[0] <= 90
-        ]
-        history.append((now, [observed_at, amps, valid]))
-        history = history[-100:]
         payload = json.dumps({
             "amps": amps, "observedAt": observed_at, "valid": valid,
-            "samples": [entry[1] for entry in history],
+            "connectors": {
+                twcid.hex(): [entry[1] for entry in entries]
+                for twcid, entries in history.items()
+            },
         })
         if self.setStatus(
             b"all", "current_measurement", "currentMeasurement", payload, ""

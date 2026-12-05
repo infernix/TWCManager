@@ -47,6 +47,8 @@ def new_api(**config_overrides):
     # Start each test without inherited class-level token state
     api.carApiBearerToken = ""
     api.carApiRefreshToken = ""
+    api.carApiLastErrorTime = 0
+    api.errorCount = 0
     return api
 
 
@@ -310,3 +312,187 @@ def test_vehicle_read_retries_expired_owner_token_with_refreshed_credentials(
     assert (
         requests_mock.last_request.headers["Authorization"] == "Bearer " + replacement
     )
+
+
+def test_background_refresh_is_single_flight_and_releases_worker_on_failure():
+    api = new_api(teslaApiClientID="")
+    api.carApiRefreshToken = "old"
+    with patch("TWCManager.Vehicle.TeslaAPI.Thread") as thread:
+        api.refreshTokenIfNeeded(background=True)
+        api.refreshTokenIfNeeded(background=True)
+        thread.assert_called_once()
+        worker = thread.call_args.kwargs["target"]
+    with patch.object(api, "refreshTokenIfNeeded", side_effect=RuntimeError("network")):
+        with pytest.raises(RuntimeError):
+            worker()
+    assert api._refreshWorkerLock.acquire(blocking=False)
+    api._refreshWorkerLock.release()
+
+
+def test_background_refresh_skips_valid_and_synced_credentials():
+    api = new_api(teslaApiClientID="")
+    api.setCarApiBearerToken(owner_token())
+    api.carApiRefreshToken = "old"
+    api.carApiTokenExpireTime = time.time() + 7200
+    with patch("TWCManager.Vehicle.TeslaAPI.Thread") as thread:
+        api.refreshTokenIfNeeded(background=True)
+        api.carApiTokenExpireTime = 0
+        api.master.tokenSyncEnabled.return_value = True
+        api.refreshTokenIfNeeded(background=True)
+    thread.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["rate", "wake", "limit"])
+def test_vehicle_command_refreshes_expired401_once(operation, requests_mock):
+    api = new_api(teslaApiClientID="")
+    api.setCarApiBearerToken(owner_token())
+    api.carApiRefreshToken = "old"
+    replacement = owner_token(sub="renewed")
+    requests_mock.post(PKCE_TOKEN_URL, json={
+        "access_token": replacement, "refresh_token": "new", "expires_in": 7200,
+    })
+    vehicle = Mock(VIN="VIN_A")
+    api.master.chargingPriorityBlocksStart.return_value = False
+    api.master.isVehicleStopPending.return_value = False
+    suffix = {"rate": "/command/set_charging_amps", "wake": "/wake_up",
+              "limit": "/command/set_charge_limit"}[operation]
+    url = api.getCarApiBaseURL() + "/VIN_A" + suffix
+    requests_mock.post(url, [
+        {"status_code": 401, "text": "expired"},
+        {"json": {"response": {"result": True, "state": "online"}}},
+    ])
+    if operation == "rate":
+        assert api.setChargeRate(16, vehicle)["response"]["result"] is True
+    elif operation == "wake":
+        assert api.wakeVehicle(vehicle)["response"]["state"] == "online"
+    else:
+        from TWCManager.Vehicle.TeslaAPI import CarApiVehicle
+        vehicle.carapi = api
+        vehicle.verifyCert = True
+        vehicle.ready.return_value = True
+        api.getCarApiRetryRemaining = Mock(return_value=0)
+        assert CarApiVehicle._write_charge_limit(vehicle, 80) is True
+    assert requests_mock.last_request.headers["Authorization"] == "Bearer " + replacement
+
+
+@pytest.mark.parametrize("body", ["expired", "<html>revoked</html>"])
+def test_command401_is_bounded_and_never_parses_html_as_success(body, requests_mock):
+    import requests
+
+    api = new_api(teslaApiClientID="")
+    api.setCarApiBearerToken(owner_token())
+    api.carApiRefreshToken = "old"
+    requests_mock.post(PKCE_TOKEN_URL, json={
+        "access_token": owner_token(sub="new"), "refresh_token": "new", "expires_in": 7200,
+    })
+    url = api.getCarApiBaseURL() + "/VIN_A/command/charge_stop"
+    requests_mock.post(url, status_code=401, text=body)
+    with pytest.raises(requests.exceptions.HTTPError):
+        api._vehicleCommandPost(url, {"Authorization": "Bearer " + api.getCarApiBearerToken()})
+    commands = [r for r in requests_mock.request_history if r.url == url]
+    assert len(commands) == (2 if body == "expired" else 1)
+    assert api.getCarApiBearerToken() == ""
+
+
+def test_concurrent_refresh_waiter_never_spends_rotated_refresh_token():
+    from threading import Event, Thread
+
+    api = new_api(teslaApiClientID="")
+    api.carApiRefreshToken = "old"
+    observed = Event()
+    original = api.getCarApiRefreshToken
+
+    def token_read():
+        token = original()
+        observed.set()
+        return token
+
+    api.getCarApiRefreshToken = token_read
+    result = []
+    with patch.object(api, "_apiRefreshLocked") as refresh:
+        with api._refreshLock:
+            thread = Thread(target=lambda: result.append(api.apiRefresh()))
+            thread.start()
+            assert observed.wait(2)
+            api.carApiRefreshToken = "rotated"
+            api.carApiBearerToken = "replacement"
+        thread.join(2)
+        assert not thread.is_alive()
+        refresh.assert_not_called()
+    assert result == [True]
+
+
+def test_synced_credentials_never_refresh_even_for_direct_call():
+    api = new_api(teslaApiClientID="")
+    api.master.tokenSyncEnabled.return_value = True
+    with patch.object(api, "_apiRefreshLocked") as refresh:
+        assert api.apiRefresh() is False
+    refresh.assert_not_called()
+
+
+def test_rate_retry_rechecks_stop_hold_after_token_refresh(requests_mock):
+    api = new_api(teslaApiClientID="")
+    api.setCarApiBearerToken(owner_token())
+    api.carApiRefreshToken = "old"
+    vehicle = Mock(VIN="VIN_A")
+    api.master.chargingPriorityBlocksStart.return_value = False
+    api.master.isVehicleStopPending.side_effect = [False, True]
+    requests_mock.post(PKCE_TOKEN_URL, json={
+        "access_token": owner_token(sub="renewed"), "refresh_token": "new", "expires_in": 7200,
+    })
+    url = api.getCarApiBaseURL() + "/VIN_A/command/set_charging_amps"
+    requests_mock.post(url, status_code=401, text="expired")
+    assert api.setChargeRate(16, vehicle) is False
+    assert len([r for r in requests_mock.request_history if r.url == url]) == 1
+
+
+def test_startup_sync_survives_settings_and_hourly_sync_accepts_new_pair(requests_mock):
+    api = new_api(teslaApiClientID="")
+    first, second = owner_token(sub="first"), owner_token(sub="second")
+    assert api.applySyncedTokens(first, "source-refresh-1")
+    assert api.apiRefresh() is False  # source not registered yet
+    api.restoreApiTokens(owner_token(sub="stale"), "stale-refresh", 0)
+    assert api.getCarApiBearerToken() == first
+    api.master.tokenSyncEnabled.return_value = True
+    assert api.applySyncedTokens(second, "source-refresh-2")
+    assert api.getCarApiBearerToken() == second
+    assert api.getCarApiRefreshToken() == "source-refresh-2"
+    assert api.getCarApiTokenExpireTime() == 99999 * 99999 * 99999
+    assert api.setCarApiBearerToken("typed") is False
+    assert api.setCarApiRefreshToken("typed") is False
+    assert not requests_mock.called
+
+
+def test_saved_synced_sentinel_becomes_real_token_expiry_when_sync_disabled():
+    api = new_api(teslaApiClientID="")
+    expiry = int(time.time()) + 1234
+    api.restoreApiTokens(owner_token(exp=expiry), "refresh", 99999 * 99999 * 99999)
+    assert api.getCarApiTokenExpireTime() == expiry
+    assert api._ownerToken is True
+
+
+def test_teslamate_hourly_writer_uses_atomic_sync_entrypoint():
+    from TWCManager.Vehicle.TeslaMateVehicle import TeslaMateVehicle
+
+    api = new_api(teslaApiClientID="")
+    api.master.tokenSyncEnabled.return_value = True
+    tm = TeslaMateVehicle.__new__(TeslaMateVehicle)
+    tm.master = api.master
+    tm.master.getModuleByName.return_value = api
+    tm._TeslaMateVehicle__db_host = "db"
+    tm._TeslaMateVehicle__db_name = "db"
+    tm._TeslaMateVehicle__db_user = "user"
+    tm._TeslaMateVehicle__db_pass = "test-password"
+    tm.decrypt_data = lambda value: value
+    connection = Mock()
+    cursor = connection.cursor.return_value
+    cursor.fetchone.side_effect = [(owner_token(sub="first"), "r1"),
+                                  (owner_token(sub="second"), "r2")]
+    with patch("TWCManager.Vehicle.TeslaMateVehicle.psycopg2.connect", return_value=connection):
+        tm.doSyncTokens(True)
+        first = api.getCarApiBearerToken()
+        tm.doSyncTokens()
+    assert api.getCarApiBearerToken() != first
+    assert api.getCarApiRefreshToken() == "r2"
+    assert cursor.close.call_count == 2
+    assert connection.close.call_count == 2

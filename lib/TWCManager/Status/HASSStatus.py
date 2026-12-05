@@ -77,12 +77,11 @@ class HASSStatus:
     def background_task_thread(self):
         while True:
             time.sleep(self.msgRateInSeconds)
-            self.backgroundTasksLock.acquire()
-            for msgKey in self.msgQueue:
-                msg = self.msgQueue[msgKey]
-                if msg.elapsingTime < time.time():
-                    self.sendingStatusToHASS(msg)
-            self.backgroundTasksLock.release()
+            with self.backgroundTasksLock:
+                due = [msg for msg in self.msgQueue.values()
+                       if msg.elapsingTime < time.time()]
+            for msg in due:
+                self.sendingStatusToHASS(msg)
 
     def getSensorName(self, twcid, key_underscore):
         return "sensor.twcmanager_" + str(self.getTwident(twcid)) + "_" + key_underscore
@@ -164,9 +163,7 @@ class HASSStatus:
                     headers=headers,
                 )
             # Setting elapsing time to now + resendRateInSeconds
-            self.msgQueue[msg.sensor].elapsingTime = (
-                time.time() + self.resendRateInSeconds
-            )
+            self._deferMessage(msg, self.resendRateInSeconds)
         except self.requests.exceptions.ConnectionError as e:
             logger.log(
                 logging.INFO4,
@@ -193,7 +190,14 @@ class HASSStatus:
 
     def settingRetryRate(self, msg):
         # Setting elapsing time to now + retryRateInSeconds
-        self.msgQueue[msg.sensor].elapsingTime = time.time() + self.retryRateInSeconds
+        self._deferMessage(msg, self.retryRateInSeconds)
+
+    def _deferMessage(self, msg, seconds):
+        # A heartbeat may replace the queued value while this HTTP call runs.
+        # Never delay that newer observation using an older request's result.
+        with self.backgroundTasksLock:
+            if self.msgQueue.get(msg.sensor) is msg:
+                msg.elapsingTime = time.time() + seconds
 
 
 class HASSMessage:

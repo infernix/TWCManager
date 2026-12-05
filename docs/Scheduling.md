@@ -62,27 +62,33 @@ the ordinary snapshot status after disabling ownership.
 Validated schedule requests persist `desiredChargeSchedules` separately from the
 last authoritative `managedChargeSchedules` readback. Failed connection, write,
 or readback never discards the last confirmation or promotes intent to confirmed
-state. `managedChargeSchedulesUnconfirmed` is set immediately before a vehicle
-write and blocks starts until a complete set or clear reconciliation confirms
-vehicle state. Pre-write connection/read failures retain usable confirmation.
+state. Changed intent is persisted synchronously and marked unconfirmed before
+vehicle I/O; persistence failure prevents dispatch. Starts remain blocked until
+a complete authoritative set or clear reconciliation confirms vehicle state.
 Successful clear empties both maps; a failed mutating clear retains both with
 the uncertainty marker. A read-only query does not resolve that marker.
 `getManagedChargeScheduleState` exposes these as `desiredSchedules`,
 `managedSchedules`, and `scheduleUnconfirmed`.
 
 An intended active window lacking trustworthy confirmation returns
-`schedule_unconfirmed`, with window/date/start/end identifying that intended
-window (or the last confirmed active window after a failed clear). It never
-dispatches recovery and provides no physical measurement claims. Home Assistant
-must alert without consuming or resetting its recovery budget; only a confirmed
-window can authorize recovery. Re-submit the desired set or clear after physical
-connection returns to reconcile; no retry wakes a disconnected vehicle.
+`schedule_unconfirmed` after physical identity and fresh target evidence are checked.
+`scheduleConfirmed` distinguishes intended boundaries from confirmed permission.
+Home Assistant may spend an existing same-date recovery reservation to reconcile
+the desired set, requiring exact authoritative readback before the ordinary start
+guards run. A failed reconciliation consumes that reservation but never starts.
+An unresolved later intended date cannot replenish the date-scoped budget.
+Reconciliation time counts toward the 900-second telemetry freshness bound.
 
-An enabled, already-active local-today confirmed window is retained during set
-reconciliation only when its exact ID and boundaries still match authoritative
-vehicle readback. Reduced energy demand cannot postpone its start mid-window;
-future days remain optimized. Explicit clear and target-reached clearing are
-unchanged. Requested intent and the returned confirmed set may therefore differ.
+A requested today window is installed with the planner's future start. An
+already-active intended window is not pinned to a past start: if the planner
+omits today, an idle car gets the next quarter start with the active end,
+while a car already drawing keeps its session through the charge guard.
+Confirmed boundaries still require exact authoritative readback before reuse.
+Successful reconciliation synchronizes desired and confirmed sets; explicit
+clear/target-reached clearing remain authoritative. Missing demand telemetry
+preserves schedules rather than being interpreted as zero demand. An expired
+daily minimum no longer excludes remaining periods within the permitted price
+ceiling.
 
 Connector electrical discovery is distinct from vehicle-command authority. A
 fresh non-error connector in ambiguous ready state may receive a reserved minimum
@@ -91,10 +97,49 @@ reported pilot limits and actual draw remain reserved; known vehicles have prior
 Discovery never permits targeting a historical VIN. Vehicle commands still require
 a fresh verified identity and the managed-window and electrical guards above.
 
-The MQTT `all/currentMeasurement` companion contains actual-heartbeat timestamps,
-aggregate current, validity and at most 90 seconds/100 samples of current history.
-Unchanged actual measurements publish without the ordinary telemetry rate limit;
-cached polls and retained-message replay do not create fresh observations. HA uses
-this history to pair meter and charger observations before subtracting charger load.
+The MQTT `all/currentMeasurement` companion contains aggregate current/freshness
+and `connectors`, mapping connector IDs to genuine `[epoch, amps, valid]` heartbeat
+samples bounded to 90 seconds/100 entries per connector. HA pairs each connector
+independently with the meter report before summing charger subtraction. Mixed-time
+current sums must not be assigned another connector's earlier timestamp. Cached
+polls and retained-message replay do not create fresh observations.
 Every watchdog endpoint response is journaled with sanitized SOC/limit/age and full
 result detail; no access tokens or configuration credentials enter this audit record.
+
+Explicit supervised checks/recovery may obtain missing SOC/limit evidence through
+a complete direct BLE charge-state read after verified home identity and active
+window checks. Reuse is in-memory, scoped to VIN/window, with age measured from the
+original read start and a 900-second expiry. Reuse never refreshes observation age.
+HA retains ownership of grace, attempt reservation and recovery spacing.
+
+Verified connector identity establishes home presence without network latency.
+GPS refresh/calibration runs on a dedicated worker, preserving stale-fix rejection,
+fresh physical identity revalidation, and sunrise/settings updates. Neither the
+RS485 heartbeat loop nor the VIN-query worker may wait for that network fetch.
+
+## Home Assistant charging priority
+
+Publish a configured vehicle VIN or `equal` to retained MQTT topic
+`TWC/control/chargingPriority`. The preference is persisted as
+`chargingPriorityVIN`; `/api/getStatus` exposes `chargingPriority` with selected
+VIN, eligibility and held-vehicle stop/current confirmation. Unknown VINs are
+rejected. This is capacity selection, not a start command or permission to
+override managed windows, owner charge limits, pause or HA recovery budgets.
+
+Electrical allocation is independent of scheduling, SOC and automatic-start
+eligibility. A single car drawing at least 1 A receives the full available site
+allowance, capped by its connector limit. In `equal` mode, both active cars share
+the allowance. In VIN priority mode, the selected car gets all available current
+while active; another active car is stopped through BLE/API and blocked from
+restarting until the selected car is idle. If the selected car is idle, the other
+car gets the allowance. An idle vehicle's unused pilot and outstanding offer do
+not reserve a share. Existing actual consumption still reduces available headroom
+during current reductions. Fresh electrical measurements remain mandatory.
+
+The HA selector exposes Loki, Thor and Equal. Changing mode invalidates queued
+priority-owned stops; dispatch rechecks the current policy. Idle cars are not
+stopped merely to reclaim capacity, and no unused share is reserved.
+Scheduling still guards automatic starts, not distribution to an already charging
+vehicle. No load-balancing decision changes owner battery limits or recovery budgets.
+This is feedback control, not electrical isolation: a second car can begin drawing
+before the next heartbeat and current reduction. Site phase protection remains active.

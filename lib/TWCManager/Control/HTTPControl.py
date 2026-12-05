@@ -1,3 +1,4 @@
+import errno
 import jinja2
 import json
 import logging
@@ -24,6 +25,10 @@ logger = LoggerFactory.get_logger("HTTP", "Control")
 
 class ThreadingSimpleServer(ThreadingMixIn, HTTPServer):
     address_family = socket.AF_INET6
+
+
+class ThreadingIPv4Server(ThreadingSimpleServer):
+    address_family = socket.AF_INET
 
 
 class HTTPControl:
@@ -74,7 +79,12 @@ class HTTPControl:
 
         while port_attempt < max_port_attempts and httpd is None:
             try:
-                httpd = ThreadingSimpleServer(("::", self.httpPort), HTTPHandler)
+                try:
+                    httpd = ThreadingSimpleServer(("::", self.httpPort), HTTPHandler)
+                except OSError as exc:
+                    if exc.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+                        raise
+                    httpd = ThreadingIPv4Server(("0.0.0.0", self.httpPort), HTTPHandler)
                 logger.info(
                     "HTTPControl: HTTP server created successfully on port %s",
                     self.httpPort,
@@ -1045,7 +1055,11 @@ def CreateHTTPHandlerClass(master):
                     return
 
                 try:
-                    result = vehicle.setManagedChargeSchedules(data["vin"], schedules)
+                    result = vehicle.setManagedChargeSchedules(
+                        data["vin"],
+                        schedules,
+                        allow_relaxed=bool(data.get("relaxed", False)),
+                    )
                 except ValueError as exc:
                     self.sendJSON(400, {"error": str(exc)})
                 except RuntimeError as exc:
@@ -1590,7 +1604,7 @@ def CreateHTTPHandlerClass(master):
 
             # Parse POST parameters
             self.fields.clear()
-            length = int(self.headers.get("content-length"))
+            length = int(self.headers.get("content-length", 0))
             self.post_data = self.rfile.read(length)
 
             if self.url.path.startswith("/api/"):

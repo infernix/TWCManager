@@ -31,6 +31,10 @@ def make_api(vehicles, last_command_time=0):
     from TWCManager.Vehicle.TeslaAPI import TeslaAPI
 
     api = TeslaAPI.__new__(TeslaAPI)
+    api.master = Mock()
+    api.master.chargingPriorityBlocksStart.return_value = False
+    api.master.priorityStopDispatchAllowed.return_value = True
+    api.master.isVehicleStopPending.return_value = False
     api.getLastStartOrStopChargeTime = Mock(return_value=last_command_time)
     api.car_api_available = Mock(return_value=True)
     api.getCarApiVehicles = Mock(return_value=vehicles)

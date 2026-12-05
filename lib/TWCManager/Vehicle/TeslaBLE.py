@@ -197,7 +197,8 @@ class TeslaBLE:
         return (
             self.master is not None
             and hasattr(self.master, "isVehicleStopPending")
-            and self.master.isVehicleStopPending(vin) is True
+            and (self.master.isVehicleStopPending(vin) is True
+                 or self.master.chargingPriorityBlocksStart(vin) is True)
         )
 
     def car_api_charge(self, task):
@@ -536,6 +537,10 @@ class TeslaBLE:
         Returns command output string or None on failure.
         """
         try:
+            if command == "charging-stop" and not self.master.priorityStopDispatchAllowed(vin):
+                return None
+            if command in ("charging-start", "charging-set-amps") and self._isVehicleStopPending(vin):
+                return None
             # Validate inputs
             if not vin or not command:
                 logger.error("sendCommand called with invalid vin or command")
@@ -582,6 +587,10 @@ class TeslaBLE:
                     command_string.extend(str(arg) for arg in args)
                 else:
                     command_string.append(str(args))
+            if command in ("charging-start", "charging-set-amps") and self._isVehicleStopPending(vin):
+                return None
+            if command == "charging-stop" and not self.master.priorityStopDispatchAllowed(vin):
+                return None
 
             # Use improved timeout handling with process group management
             commandTimeout = self.commandTimeout if timeout is None else timeout
@@ -662,6 +671,8 @@ class TeslaBLE:
                         f"Wake command may have failed for {vehicle_vin}, proceeding with charge rate"
                     )
 
+                if self._isVehicleStopPending(vehicle_vin):
+                    return False
                 ret = self.sendCommand(vehicle_vin, "charging-set-amps", charge_rate)
                 if ret is None:
                     logger.error(
@@ -700,6 +711,8 @@ class TeslaBLE:
                                 f"Wake command may have failed for {vehicle_vin}, proceeding with charge rate"
                             )
 
+                        if self._isVehicleStopPending(vehicle_vin):
+                            continue
                         ret = self.sendCommand(
                             vehicle_vin, "charging-set-amps", charge_rate
                         )
@@ -822,11 +835,17 @@ class TeslaBLE:
                 retries=0,
                 timeout=self.stopCommandTimeout,
             )
+            if getattr(self.master.chargingPriorityDispatch, "task", None) is not None:
+                state = self.get_charge_state(vin)
+                return isinstance(state, dict) and state.get("chargingState") == "Stopped"
             if ret is None:
                 logger.error(f"Failed to send charging-stop command to {vin}")
                 return False
 
             success = self.parseCommandOutput(ret)
+            if not success and "not_charging" in ret.lower():
+                state = self.get_charge_state(vin)
+                success = isinstance(state, dict) and state.get("chargingState") == "Stopped"
             logger.info(
                 f"Stop charging for {vin}: {'success' if success else 'failed'}"
             )

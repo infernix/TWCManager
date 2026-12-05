@@ -656,6 +656,9 @@ def charging_supervisor(monkeypatch):
     from TWCManager.TWCSlave import TWCSlave
 
     master = Mock()
+    master.chargingPriorityTarget.side_effect = lambda twc, requested: requested
+    master.chargingPriorityReservation.side_effect = lambda twc: max(
+        0, twc.lastAmpsOffered, twc.reportedAmpsActual, twc.reportedAmpsMax)
     master.config = {"config": {"minAmpsPerTWC": 6, "wiringMaxAmpsAllTWCs": 16}}
     master.settings = {"Vehicles": {"VIN": {
         "managedChargeSchedulingEnabled": True,
@@ -713,6 +716,47 @@ def test_supervision_is_explicit_persistent_and_releaseable(charging_supervisor)
     assert not controller.managedScheduleBlocksStart("VIN")
 
 
+def test_recovery_starts_with_matching_charger_vin_when_verification_is_stale(
+    charging_supervisor,
+):
+    controller, master, twc, backend, clock = charging_supervisor
+    twc.vehicleIdentityVerified = False
+    twc.chargingMeasurementVIN = None
+
+    response = supervisor_request(controller, action="recover", supervise=True)
+
+    assert response["status"] == "recovering", response
+    backend.car_api_charge.assert_called_once()
+
+
+def test_check_uses_fresh_wall_connector_soc_when_ha_telemetry_stale(charging_supervisor):
+    controller, master, twc, backend, clock = charging_supervisor
+    twc.lastBatterySOC = 33
+    twc.lastChargeLimit = 80
+    twc.chargingHeartbeatMonotonic = clock["mono"] - 5
+    backend.get_charge_state.return_value = None
+
+    response = controller.checkVehicleCharging(
+        "VIN", action="check", supervise=True,
+        soc=None, chargeLimit=None, telemetryAge=None,
+    )
+
+    assert response["status"] == "idle"
+    assert response["telemetry"] == {
+        "soc": 33, "chargeLimit": 80, "telemetryAge": 5,
+    }
+
+
+def test_check_does_not_relax_identity_without_recovery(charging_supervisor):
+    controller, master, twc, backend, clock = charging_supervisor
+    twc.vehicleIdentityVerified = False
+
+    response = supervisor_request(controller)
+
+    assert response["status"] == "unverified"
+    backend.car_api_charge.assert_not_called()
+
+
 def test_pause_survives_same_date_replan_but_not_next_date(charging_supervisor):
     controller, master, twc, backend, clock = charging_supervisor
     supervisor_request(controller, action="pause", supervise=True)
@@ -749,6 +793,110 @@ def test_recovery_safety_guards(charging_supervisor, guard, expected):
     response = controller.checkVehicleCharging("VIN", action="recover", soc=80 if guard == "target" else 40,
                                               chargeLimit=80, telemetryAge=901 if guard == "telemetry" else 0)
     assert response["status"] == expected
+    backend.car_api_charge.assert_not_called()
+
+
+def test_supervised_check_reads_complete_live_charge_tuple(charging_supervisor):
+    controller, master, twc, backend, clock = charging_supervisor
+    master.getModuleByName.side_effect = lambda name: backend if name == "TeslaBLE" else controller
+
+    def read_state(vin):
+        clock["mono"] += 2
+        return {"batteryLevel": 42, "chargeLimit": 80}
+
+    backend.get_charge_state.side_effect = read_state
+    response = controller.checkVehicleCharging("VIN", supervise=True,
+        soc=40, chargeLimit=80, telemetryAge=3600)
+    assert response["status"] == "idle"
+    assert response["telemetry"] == {"soc": 42, "chargeLimit": 80, "telemetryAge": 2}
+    backend.car_api_charge.assert_not_called()
+    assert controller.checkVehicleCharging("VIN", action="recover", supervise=True)["status"] == "recovering"
+
+
+@pytest.mark.parametrize("state", [
+    {"batteryLevel": 42}, {"chargeLimit": 80},
+    {"batteryLevel": 42, "chargeLimit": True},
+    {"batteryLevel": 42, "chargeLimit": float("nan")},
+    RuntimeError("read failed"),
+])
+def test_live_read_cannot_refresh_incomplete_or_failed_tuple(charging_supervisor, state):
+    controller, master, twc, backend, clock = charging_supervisor
+    master.getModuleByName.side_effect = lambda name: backend if name == "TeslaBLE" else controller
+    if isinstance(state, Exception):
+        backend.get_charge_state.side_effect = state
+    else:
+        backend.get_charge_state.return_value = state
+    response = controller.checkVehicleCharging("VIN", action="recover", supervise=True,
+        soc=40, chargeLimit=80, telemetryAge=3600)
+    assert response["status"] == "unverified"
+    assert response["telemetry"] is None
+    backend.car_api_charge.assert_not_called()
+
+
+def test_live_read_requires_explicit_supervision_and_rechecks_identity(charging_supervisor):
+    controller, master, twc, backend, clock = charging_supervisor
+    master.getModuleByName.side_effect = lambda name: backend if name == "TeslaBLE" else controller
+    assert controller.checkVehicleCharging("VIN")["status"] == "unverified"
+    backend.get_charge_state.assert_not_called()
+
+    def disconnect_during_read(vin):
+        twc.currentVIN = "OTHER"
+        return {"batteryLevel": 42, "chargeLimit": 80}
+
+    backend.get_charge_state.side_effect = disconnect_during_read
+    response = controller.checkVehicleCharging("VIN", action="recover", supervise=True)
+    assert response["status"] == "unverified"
+    backend.car_api_charge.assert_not_called()
+    twc.currentVIN = "VIN"
+    clock["mono"] += 10
+    twc._record_charging_measurement()
+    response = controller.checkVehicleCharging("VIN", supervise=True)
+    assert response["status"] == "idle"
+    assert response["telemetry"]["telemetryAge"] == 10
+    backend.get_charge_state.assert_called_once_with("VIN")
+
+
+def test_live_observation_cache_ages_and_expires(charging_supervisor):
+    controller, master, twc, backend, clock = charging_supervisor
+    master.getModuleByName.side_effect = lambda name: backend if name == "TeslaBLE" else controller
+    backend.get_charge_state.return_value = {"batteryLevel": 42, "chargeLimit": 80}
+    assert controller.checkVehicleCharging("VIN", supervise=True)["telemetry"]["telemetryAge"] == 0
+    clock["mono"] += 500
+    twc._record_charging_measurement()
+    response = controller.checkVehicleCharging("VIN", supervise=True)
+    assert response["status"] == "idle"
+    assert response["telemetry"]["telemetryAge"] == 500
+    backend.get_charge_state.assert_called_once_with("VIN")
+    clock["mono"] += 401
+    twc._record_charging_measurement()
+    backend.get_charge_state.return_value = None
+    response = controller.checkVehicleCharging("VIN", action="recover", supervise=True)
+    assert response["status"] == "unverified"
+    assert response["telemetry"] is None
+    assert backend.get_charge_state.call_count == 2
+    backend.car_api_charge.assert_not_called()
+
+
+def test_live_observation_cache_does_not_cross_managed_windows(charging_supervisor):
+    controller, master, twc, backend, clock = charging_supervisor
+    master.getModuleByName.side_effect = lambda name: backend if name == "TeslaBLE" else controller
+    backend.get_charge_state.return_value = {"batteryLevel": 42, "chargeLimit": 80}
+    controller.checkVehicleCharging("VIN", supervise=True)
+    schedule = master.settings["Vehicles"]["VIN"]["managedChargeSchedules"]["2026-10-15"]
+    schedule["startTime"] = "22:30"
+    backend.get_charge_state.return_value = None
+    response = controller.checkVehicleCharging("VIN", action="recover", supervise=True)
+    assert response["status"] == "unverified"
+    assert response["telemetry"] is None
+    assert backend.get_charge_state.call_count == 2
+    backend.car_api_charge.assert_not_called()
+
+
+def test_live_read_preserves_existing_target_guard(charging_supervisor):
+    controller, master, twc, backend, clock = charging_supervisor
+    master.getModuleByName.side_effect = lambda name: backend if name == "TeslaBLE" else controller
+    backend.get_charge_state.return_value = {"batteryLevel": 80, "chargeLimit": 80}
+    assert controller.checkVehicleCharging("VIN", action="recover", supervise=True)["status"] == "target_reached"
     backend.car_api_charge.assert_not_called()
 
 
@@ -839,7 +987,7 @@ def test_unconfirmed_schedule_reports_intended_window_without_recovery(charging_
     if not history:
         settings["managedChargeSchedules"] = {}
 
-    snapshot = supervisor_request(controller, action="recover", supervise=True)
+    snapshot = supervisor_request(controller, supervise=True)
 
     assert snapshot["status"] == "schedule_unconfirmed"
     assert snapshot["window"] == "2026-10-15T23:30/02:30"
@@ -862,50 +1010,64 @@ def test_missing_confirmation_is_not_outside_window(charging_supervisor):
     backend.car_api_charge.assert_not_called()
 
 
-class TestManagedRunningSession:
-    VIN = "TESTVIN"
+@pytest.mark.parametrize('confirmed', [False, True])
+def test_budgeted_recovery_reconciles_before_start(charging_supervisor, monkeypatch, confirmed):
+    controller, master, twc, backend, clock = charging_supervisor
+    settings = master.settings['Vehicles']['VIN']
+    intended = settings.pop('managedChargeSchedules')
+    settings['desiredChargeSchedules'] = intended
+    settings['managedChargeSchedulesUnconfirmed'] = True
+    calls = []
 
-    @pytest.fixture
-    def enforcement(self):
-        from datetime import datetime
-        from TWCManager.Vehicle.VehiclePriority import VehiclePriority
+    def reconcile(vin, schedules):
+        calls.append((vin, schedules))
+        backend.car_api_charge.assert_not_called()
+        if not confirmed:
+            raise RuntimeError('readback unavailable')
+        settings['managedChargeSchedules'] = intended.copy()
+        settings['managedChargeSchedulesUnconfirmed'] = False
 
-        master = Mock()
-        master.settings = {
-            "Vehicles": {
-                self.VIN: {
-                    "managedChargeSchedulingEnabled": True,
-                    "managedChargeSchedules": {},
-                    "managedChargeSchedulesUnconfirmed": False,
-                }
-            }
-        }
-        master.config = {"config": {}}
-        master.queueUrgentStop = Mock()
-        master.queue_background_task = Mock()
-        master.cancelVehicleStop = Mock()
-        controller = VehiclePriority(master)
-        return controller, master, datetime(2026, 12, 4, 12, 0)
+    monkeypatch.setattr(controller, 'setManagedChargeSchedules', reconcile)
+    result = supervisor_request(controller, action='recover', supervise=True)
+    assert calls == [('VIN', list(intended.values()))]
+    assert result['status'] == ('recovering' if confirmed else 'schedule_unconfirmed')
+    assert result['scheduleConfirmed'] is confirmed
+    assert backend.car_api_charge.called is confirmed
 
-    @staticmethod
-    def schedule(date, start, end):
-        return {"date": date, "startTime": start, "endTime": end}
 
-    def set_schedule(self, master, start, end, date="2026-12-04"):
-        master.settings["Vehicles"][self.VIN]["managedChargeSchedules"] = {
-            date: self.schedule(date, start, end)
-        }
+def test_unconfirmed_target_reached_never_reconciles_or_starts(charging_supervisor, monkeypatch):
+    controller, master, twc, backend, clock = charging_supervisor
+    settings = master.settings['Vehicles']['VIN']
+    settings['desiredChargeSchedules'] = settings.pop('managedChargeSchedules')
+    reconcile = Mock()
+    monkeypatch.setattr(controller, 'setManagedChargeSchedules', reconcile)
+    result = controller.checkVehicleCharging('VIN', action='recover', supervise=True,
+                                             soc=81, chargeLimit=80, telemetryAge=0)
+    assert result['status'] == 'target_reached'
+    assert result['scheduleConfirmed'] is False
+    reconcile.assert_not_called()
+    backend.car_api_charge.assert_not_called()
 
-    def test_draw_without_schedule_is_stopped(self, enforcement):
-        controller, master, wall = enforcement
 
-        controller.observeManagedCharging(self.VIN, 6.0, monotonic=1000, wall=wall)
+def test_reconciliation_time_expires_recovery_telemetry(charging_supervisor, monkeypatch):
+    controller, master, twc, backend, clock = charging_supervisor
+    settings = master.settings['Vehicles']['VIN']
+    intended = settings.pop('managedChargeSchedules')
+    settings['desiredChargeSchedules'] = intended
+    settings['managedChargeSchedulesUnconfirmed'] = True
 
-        master.queueUrgentStop.assert_called_once_with(self.VIN)
+    def reconcile(vin, schedules):
+        clock['mono'] += 10
+        twc._record_charging_measurement()
+        settings['managedChargeSchedules'] = intended.copy()
+        settings['managedChargeSchedulesUnconfirmed'] = False
 
-    def test_draw_with_future_schedule_is_manual(self, enforcement):
-        controller, master, wall = enforcement
-        self.set_schedule(master, "14:00", "15:00")
+    monkeypatch.setattr(controller, 'setManagedChargeSchedules', reconcile)
+    result = controller.checkVehicleCharging('VIN', action='recover', supervise=True,
+                                             soc=40, chargeLimit=80, telemetryAge=895)
+    assert result['status'] == 'unverified'
+    assert result['telemetry'] is None
+    backend.car_api_charge.assert_not_called()
 
 
 class TestManagedRunningSession:
@@ -969,7 +1131,7 @@ class TestManagedRunningSession:
 
         self.sustain(controller, wall)
 
-        master.queueUrgentStop.assert_called_once_with(self.VIN)
+        master.queueUrgentStop.assert_called_once_with(self.VIN, reason="schedule")
 
     def test_sustained_draw_with_future_schedule_is_stopped(self, enforcement):
         controller, master, wall = enforcement
@@ -977,7 +1139,7 @@ class TestManagedRunningSession:
 
         self.sustain(controller, wall)
 
-        master.queueUrgentStop.assert_called_once_with(self.VIN)
+        master.queueUrgentStop.assert_called_once_with(self.VIN, reason="schedule")
 
     def test_sustained_draw_in_active_window_is_scheduled(self, enforcement):
         controller, master, wall = enforcement
@@ -996,7 +1158,7 @@ class TestManagedRunningSession:
 
         self.sustain(controller, wall)
 
-        master.queueUrgentStop.assert_called_once_with(self.VIN)
+        master.queueUrgentStop.assert_called_once_with(self.VIN, reason="schedule")
 
     def test_disabled_scheduling_is_not_enforced(self, enforcement):
         controller, master, wall = enforcement
