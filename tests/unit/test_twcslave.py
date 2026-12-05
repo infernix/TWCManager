@@ -534,6 +534,18 @@ class TestTWCSlaveVehicleRateControl:
             }
         )
 
+    @pytest.mark.parametrize("rate", [0, 1])
+    def test_subminimum_vehicle_rate_is_not_translated_to_stop(self, slave, rate):
+        vehicle = Mock()
+        vehicle.VIN = "TESTVIN"
+        slave.getCurrentVehicle = Mock(return_value=vehicle)
+
+        result = slave._queue_vehicle_rate(rate)
+
+        assert result is False
+        slave.master.queue_background_task.assert_not_called()
+
+
     def test_vehicle_rate_waits_for_known_vin(self, slave):
         slave.getCurrentVehicle = Mock(return_value=None)
 

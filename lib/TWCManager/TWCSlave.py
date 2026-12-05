@@ -296,6 +296,11 @@ class TWCSlave:
         return self.wiringMaxAmps
 
     def _queue_vehicle_rate(self, chargeRate):
+        # The Tesla command tool translates charging-set-amps 1 into a stop.
+        # Never send 0/1 A as a vehicle rate; leave the session to the Wall
+        # Connector pilot instead of terminating it.
+        if int(chargeRate) < 2:
+            return False
         if not self._vehicle_identity_verified_for_api_control():
             return False
         vehicle = self.getCurrentVehicle()
