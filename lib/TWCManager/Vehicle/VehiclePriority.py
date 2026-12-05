@@ -627,6 +627,20 @@ class VehiclePriority:
             unconfirmed = vehicle_settings.get("managedChargeSchedulesUnconfirmed", False)
             if unconfirmed or window is None:
                 window = desired_window or window
+            charge_now_window = None
+            if window is None and self._chargeNowActive(vin):
+                override = vehicle_settings.get("chargeNow") or {}
+                try:
+                    tz = self._scheduleTimezone()
+                    start_dt = datetime.fromtimestamp(float(override["grantedAt"]), tz)
+                    end_dt = datetime.fromtimestamp(float(override["expiresAt"]), tz)
+                    charge_now_window = (
+                        f"{start_dt.date().isoformat()}T"
+                        f"{start_dt.strftime('%H:%M')}/{end_dt.strftime('%H:%M')}"
+                    )
+                    window = charge_now_window
+                except (KeyError, TypeError, ValueError):
+                    charge_now_window = None
             supervisor = vehicle_settings.get("chargingSupervisor", {})
             changed = False
             if supervise or action == "release":
@@ -651,12 +665,14 @@ class VehiclePriority:
                     data["telemetry"]["telemetryAge"] = telemetryAge + time.monotonic() - telemetry_received
                 return dict(data, status=status, detail=detail)
 
-            needs_confirmation = bool(window and (
+            needs_confirmation = bool(window and not charge_now_window and (
                 unconfirmed or self._activeManagedWindow(vin) is None))
-            data['scheduleConfirmed'] = bool(window and not needs_confirmation)
+            data['scheduleConfirmed'] = bool(
+                window and (charge_now_window or not needs_confirmation))
             if window is None:
                 return result("outside_window", "No confirmed active managed window")
-            if supervisor.get("pausedDate") == data["date"]:
+            if (not charge_now_window
+                    and supervisor.get("pausedDate") == data["date"]):
                 return result("paused", "Automatic starts paused for this window")
             try:
                 self._requireHomeChargerConnection(vin)
@@ -739,7 +755,7 @@ class VehiclePriority:
                 if telemetryAge > 900:
                     data['telemetry'] = None
             # A synchronous vehicle read can outlive identity or the window.
-            if self._activeManagedWindow(vin) != window:
+            if not charge_now_window and self._activeManagedWindow(vin) != window:
                 return result("outside_window", "Managed window ended during telemetry read")
             try:
                 self._requireHomeChargerConnection(vin)
@@ -796,7 +812,8 @@ class VehiclePriority:
             if not supervisor.get("enabled"):
                 return result("unverified", "Explicit HA supervision is required for recovery")
             self._saveChargingSupervisor()
-            if self._activeManagedWindow(vin) != window or not self._watchdogPowerReady(vin, relaxed_identity):
+            if ((not charge_now_window and self._activeManagedWindow(vin) != window)
+                    or not self._watchdogPowerReady(vin, relaxed_identity)):
                 return result("waiting_for_power", "Window or allocation changed before dispatch")
             self._watchdog_dispatch.window = window
             self._watchdog_dispatch.started = time.monotonic()
@@ -917,9 +934,11 @@ class VehiclePriority:
             self._session_state.pop(vin, None)
             self.master.queue_background_task({"cmd": "saveSettings"})
             self.master.cancelScheduleStop(vin)
+            self.master.cancelStopCarsCharging(vin)
         if enabled:
             self._clearStartSuppression(vin)
-            if self.master.getTWCbyVIN(vin) is not None:
+            twc = self.master.getTWCbyVIN(vin) or self._recoveryTWC(vin)
+            if twc is not None:
                 self.master.queue_background_task(
                     {"cmd": "charge", "charge": True, "vin": vin}
                 )

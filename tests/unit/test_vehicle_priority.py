@@ -747,6 +747,36 @@ def test_check_uses_fresh_wall_connector_soc_when_ha_telemetry_stale(charging_su
     }
 
 
+def test_charge_now_is_reported_as_watchdog_window_and_recoverable(charging_supervisor):
+    controller, master, twc, backend, clock = charging_supervisor
+    settings = master.settings["Vehicles"]["VIN"]
+    settings["managedChargeSchedules"] = {}
+    settings["desiredChargeSchedules"] = {}
+    settings["chargeNow"] = {
+        "grantedAt": clock["wall"] - 60,
+        "expiresAt": clock["wall"] + 3600,
+    }
+    twc.lastBatterySOC = 33
+    twc.lastChargeLimit = 80
+    twc.chargingHeartbeatMonotonic = clock["mono"] - 5
+
+    check = controller.checkVehicleCharging(
+        "VIN", action="check", supervise=True,
+        soc=None, chargeLimit=None, telemetryAge=None,
+    )
+    assert check["status"] == "idle"
+    assert check["window"]
+    assert check["scheduleConfirmed"] is True
+    assert check["telemetry"]["soc"] == 33
+
+    recover = controller.checkVehicleCharging(
+        "VIN", action="recover", supervise=True,
+        soc=None, chargeLimit=None, telemetryAge=None,
+    )
+    assert recover["status"] == "recovering"
+    backend.car_api_charge.assert_called_once()
+
+
 def test_check_does_not_relax_identity_without_recovery(charging_supervisor):
     controller, master, twc, backend, clock = charging_supervisor
     twc.vehicleIdentityVerified = False

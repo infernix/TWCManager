@@ -276,6 +276,10 @@ class TWCSlave:
                 self.master.stopCarsCharging(self.currentVIN)
             return 0
 
+        # The site guard's zero-target stop must not outlive the outage.
+        if self.currentVIN:
+            self.master.cancelStopCarsCharging(self.currentVIN)
+
         if (
             int(desiredAmpsOffered) == self.__lastAPIAmpsValue
             and (self.__lastAPIAmpsRepeat > 50 or self.__lastAPIAmpsRepeat % 10 != 0)
